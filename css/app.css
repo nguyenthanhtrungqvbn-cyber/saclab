@@ -235,3 +235,7 @@ input[type=range]::-moz-range-thumb { width: 24px; height: 24px; border-radius: 
 .subtabs button { font-size: 14px; font-weight: 600; color: var(--muted); padding: 4px 0; position: relative; }
 .subtabs button.on { color: var(--text, #fff); }
 .subtabs button.on::after { content: ""; position: absolute; left: 0; right: 0; bottom: -9px; height: 2px; border-radius: 2px; background: var(--accent); }
+
+/* bảng công cụ không bao giờ che quá nửa màn hình: dài thì cuộn */
+#panel { max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
+#panel .chip small { opacity: .7; font-size: 11px; margin-left: 2px; }

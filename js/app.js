@@ -108,6 +108,7 @@ const ui = {
   beautyMode: 'face',
   beautyBrush: { heal: { size: 0.02 }, smooth: { size: 0.05, strength: 0.6 } },
   blurMode: 'bokeh',
+  faceKey: 'slim',
   lastSub: {},
   blurBrush: { mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 } },
 };
@@ -803,7 +804,7 @@ async function autoBeauty() {
   if (!(await ensureFaces())) return;
   state.face = { ...AUTO_BEAUTY };
   applyFaceFull(); commit(); renderPanel();
-  toast('Đã làm đẹp tự động. Kéo từng thanh để chỉnh thêm.');
+  toast('Đã làm đẹp tự động. Chọn từng mục bên dưới để chỉnh thêm.');
 }
 
 /* ---------- Ảnh thu nhỏ màu phim ---------- */
@@ -1290,23 +1291,34 @@ const panels = {
     }
     p.append(seg, gap());
     if (m === 'face') {
+      // gọn: một thanh trượt + hàng chọn thông số (như Chỉnh màu), để ảnh luôn thấy rõ
       const f = state.face || {};
-      for (const d of FACE_PARAMS) {
-        p.append(slider({
-          label: d.label, min: d.min, max: d.max, value: Math.round(f[d.key] || 0),
-          onInput: (v) => {
-            if (!state.face) state.face = Object.fromEntries(FACE_PARAMS.map((q) => [q.key, 0]));
-            state.face[d.key] = v;
-            if (faceReady()) previewFace(); else ensureFaces().then((ok) => ok && previewFace());
-          },
-          onChange: () => { ensureFaces().then((ok) => { if (ok) { applyFaceFull(); commit(); } }); },
-        }));
+      const d = FACE_PARAMS.find((q) => q.key === ui.faceKey) || FACE_PARAMS[0];
+      p.append(slider({
+        label: d.label, min: d.min, max: d.max, value: Math.round(f[d.key] || 0),
+        onInput: (v) => {
+          if (!state.face) state.face = Object.fromEntries(FACE_PARAMS.map((q) => [q.key, 0]));
+          state.face[d.key] = v;
+          if (faceReady()) previewFace(); else ensureFaces().then((ok) => ok && previewFace());
+        },
+        onChange: () => { ensureFaces().then((ok) => { if (ok) { applyFaceFull(); commit(); renderPanel(); } }); },
+      }));
+      const list = el('<div class="scroll" id="faceList"></div>');
+      for (const q of FACE_PARAMS) {
+        const v = Math.round(f[q.key] || 0);
+        const b = el(`<button class="chip${q.key === d.key ? ' on' : ''}">${esc(q.label)}${v ? ` <small>${v > 0 && q.min < 0 ? '+' : ''}${v}</small>` : ''}</button>`);
+        b.addEventListener('click', () => { const sl = list.scrollLeft; ui.faceKey = q.key; renderPanel(); const nl = $('#faceList'); if (nl) nl.scrollLeft = sl; });
+        list.append(b);
       }
+      p.append(list, gap());
       const row = el('<div class="row"></div>');
-      const off = el('<button class="chip">Bỏ chỉnh mặt</button>');
-      off.addEventListener('click', () => { state.face = null; replaceWork(layers(base)); commit(); renderPanel(); });
-      row.append(off, el('<span class="note" style="flex:1;padding:0">Lần đầu dùng sẽ tải mô hình AI khoảng 19 MB, sau đó chạy ngay trên máy, không cần mạng.</span>'));
-      p.append(gap(), row);
+      if (faceOn()) {
+        const off = el('<button class="chip">Bỏ chỉnh mặt</button>');
+        off.addEventListener('click', () => { state.face = null; replaceWork(layers(base)); commit(); renderPanel(); });
+        row.append(off);
+      }
+      row.append(el('<span class="note" style="flex:1;padding:0">Bấm nút so sánh ở trên để xem trước / sau.</span>'));
+      p.append(row);
       return;
     }
     const push = () => retouch.setBrush({ mode: m, ...br });
