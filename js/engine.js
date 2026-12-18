@@ -14,6 +14,9 @@ uniform sampler2D u_curve;
 uniform vec2 u_texel;
 uniform float u_original;
 uniform float u_split;
+uniform sampler2D u_fx;
+uniform float u_fxAmt;
+uniform vec4 u_fxTint;
 uniform float u_exposure, u_contrast, u_highlights, u_shadows, u_whites, u_blacks;
 uniform float u_temp, u_tint, u_sat, u_vib, u_fade, u_sharpen, u_grain, u_vignette;
 uniform float u_lutSize, u_lutAmt, u_curveOn, u_hslOn;
@@ -144,6 +147,15 @@ void main(){
   c = mix(vec3(L), c, 1.0 + u_vib * (1.0 - (mx - mn)) * 1.2);
   c = mix(vec3(L), c, 1.0 + u_sat);
 
+  // Hiệu ứng ánh sáng: phủ màu (soft light) + vệt sáng (screen)
+  if (u_fxAmt > 0.0) {
+    vec3 t = u_fxTint.rgb;
+    vec3 sl = mix(2.0 * c * t + c * c * (1.0 - 2.0 * t), sqrt(c) * (2.0 * t - 1.0) + 2.0 * c * (1.0 - t), step(0.5, t));
+    c = mix(c, sl, u_fxTint.a * u_fxAmt);
+    vec3 fx = texture2D(u_fx, v_uv).rgb * u_fxAmt;
+    c = 1.0 - (1.0 - c) * (1.0 - fx);
+  }
+
   // Phai màu (nâng điểm đen)
   c = mix(c, c * 0.82 + 0.13, u_fade);
 
@@ -199,7 +211,7 @@ export function createEngine(canvas) {
   const U = {};
   const names = ['u_img', 'u_lut', 'u_curve', 'u_texel', 'u_original', 'u_exposure', 'u_contrast', 'u_highlights',
     'u_shadows', 'u_whites', 'u_blacks', 'u_temp', 'u_tint', 'u_sat', 'u_vib', 'u_fade', 'u_sharpen', 'u_grain',
-    'u_vignette', 'u_split', 'u_lutSize', 'u_lutAmt', 'u_curveOn', 'u_hslOn', 'u_grainScale'];
+    'u_vignette', 'u_split', 'u_fx', 'u_fxAmt', 'u_fxTint', 'u_lutSize', 'u_lutAmt', 'u_curveOn', 'u_hslOn', 'u_grainScale'];
   for (const n of names) U[n] = gl.getUniformLocation(prog, n);
   U.u_hsl = gl.getUniformLocation(prog, 'u_hsl[0]');
 
@@ -216,10 +228,13 @@ export function createEngine(canvas) {
   const texImg = makeTex(0);
   const texLut = makeTex(1);
   const texCurve = makeTex(2);
+  const texFx = makeTex(3);
   gl.uniform1i(U.u_img, 0);
   gl.uniform1i(U.u_lut, 1);
   gl.uniform1i(U.u_curve, 2);
+  gl.uniform1i(U.u_fx, 3);
 
+  let hasFx = false, fxTint = [0.5, 0.5, 0.5, 0];
   let srcW = 1, srcH = 1, hasLut = false, lutSize = 2, hasCurve = false, hasSource = false;
 
   return {
@@ -260,6 +275,16 @@ export function createEngine(canvas) {
       hasCurve = true;
     },
 
+    // canvas hiệu ứng ánh sáng (cùng tỉ lệ với ảnh); null = tắt
+    setFx(drawable, tint) {
+      if (!drawable) { hasFx = false; return; }
+      gl.activeTexture(gl.TEXTURE3);
+      gl.bindTexture(gl.TEXTURE_2D, texFx);
+      gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, true);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, drawable);
+      hasFx = true; fxTint = tint || [0.5, 0.5, 0.5, 0];
+    },
+
     render(p, opts = {}) {
       if (!hasSource) return;
       const w = canvas.width, h = canvas.height;
@@ -268,6 +293,8 @@ export function createEngine(canvas) {
       gl.uniform2f(U.u_texel, k / srcW, k / srcH);
       gl.uniform1f(U.u_original, opts.original ? 1 : 0);
       gl.uniform1f(U.u_split, opts.split == null ? -1 : opts.split);
+      gl.uniform1f(U.u_fxAmt, hasFx ? (opts.fxAmt ?? 0) : 0);
+      gl.uniform4f(U.u_fxTint, fxTint[0], fxTint[1], fxTint[2], fxTint[3]);
       for (const key of Object.keys(DEFAULT_PARAMS)) gl.uniform1f(U['u_' + key], p[key] || 0);
       gl.uniform1f(U.u_lutSize, lutSize);
       gl.uniform1f(U.u_lutAmt, hasLut ? (opts.lutAmt ?? 1) : 0);

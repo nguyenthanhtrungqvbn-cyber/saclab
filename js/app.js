@@ -2,6 +2,7 @@ import { createEngine, DEFAULT_PARAMS } from './engine.js';
 import { LOOKS, LOOK_GROUPS, getLookLut, parseCube, applyLutToImageData } from './looks.js';
 import { Overlay } from './overlay.js';
 import { CropTool, bakeTransform } from './crop.js';
+import { LIGHTS, drawLight, lightThumb } from './light.js';
 import { RetouchTool, applyOp, applyOps, transformOps } from './retouch.js';
 
 const MAX_PIXELS = 16_000_000;
@@ -24,6 +25,7 @@ const I = {
   text: svg('<path d="M5 6V4h14v2M12 4v16M9 20h6"/>'),
   sticker: svg('<path d="M20 12.5V7a3 3 0 00-3-3H7a3 3 0 00-3 3v10a3 3 0 003 3h5.5z"/><path d="M20 12.5c-4 0-7.5 3.500-7.500 7.500"/><path d="M8.500 10h.01M14 10h.01"/><path d="M8.500 13.500c1 1 2.500 1.200 3.500.6"/>'),
   draw: svg('<path d="M4 20l1-4L16.500 4.500a2.100 2.100 0 013 3L8 19z"/><path d="M14.500 6.500l3 3"/>'),
+  light: svg('<circle cx="12" cy="12" r="4.500"/><path d="M12 2v2.500M12 19.500V22M2 12h2.500M19.500 12H22M5 5l1.800 1.800M17.200 17.200L19 19M5 19l1.800-1.800M17.200 6.800L19 5"/>'),
   beauty: svg('<path d="M12 3l1.600 4.400L18 9l-4.400 1.600L12 15l-1.600-4.400L6 9l4.400-1.600z"/><path d="M19 15l.700 1.800L21.500 17.500l-1.800.700L19 20l-.700-1.800L16.500 17.500l1.800-.700z"/>'),
   frame: svg('<rect x="3" y="3" width="18" height="18" rx="2"/><rect x="7" y="7" width="10" height="10" rx="1"/>'),
   none: svg('<circle cx="12" cy="12" r="9"/><path d="M5.600 5.600l12.800 12.800"/>'),
@@ -46,7 +48,7 @@ const I = {
 
 /* ---------- Danh mục ---------- */
 const TABS = [
-  ['looks', 'Màu phim', I.looks], ['adjust', 'Chỉnh sửa', I.adjust], ['crop', 'Cắt xoay', I.crop], ['beauty', 'Làm đẹp', I.beauty],
+  ['looks', 'Màu phim', I.looks], ['light', 'Ánh sáng', I.light], ['adjust', 'Chỉnh sửa', I.adjust], ['crop', 'Cắt xoay', I.crop], ['beauty', 'Làm đẹp', I.beauty],
   ['text', 'Chữ', I.text], ['sticker', 'Nhãn dán', I.sticker], ['draw', 'Vẽ', I.draw], ['frame', 'Khung', I.frame],
 ];
 // [key, nhãn, min, max]
@@ -79,6 +81,7 @@ const newState = () => ({
   frame: { size: 0, color: '#ffffff', square: false, mode: 'border', shotOn: true, info: { camera: '', lens: '', shot: '', date: '', place: '', extra: [] } },
   geom: null,
   retouch: [],
+  light: { id: null, amt: 0.7, x: 0.75, y: 0.25 },
 });
 let state = newState();
 const ui = {
@@ -168,7 +171,7 @@ function syncLook() {
 let rafId = 0;
 function renderNow() {
   if (!hasImage) return;
-  engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, original: comparing, split: ui.split });
+  engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, original: comparing, split: ui.split, fxAmt: state.light && state.light.id ? state.light.amt : 0 });
   clipOverlays();
 }
 function render() { if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; renderNow(); }); }
@@ -378,7 +381,43 @@ function useSource() {
   const src = hiActive && previewHi ? previewHi : preview;
   engine.setSource(src, src.width, src.height);
   engine.setSize(src.width, src.height);
+  syncLight();
 }
+/* ---------- Hiệu ứng ánh sáng ---------- */
+let fxCanvas = null;
+function lightTo(canvas) {
+  const L = state.light, def = LIGHTS.find((l) => l.id === L.id);
+  if (!def) { engine.setFx(null); return; }
+  drawLight(canvas.getContext('2d'), L.id, canvas.width, canvas.height, { x: L.x, y: L.y, seed: 7 });
+  engine.setFx(canvas, def.tint);
+}
+function syncLight() {
+  if (!hasImage) return;
+  if (!state.light || !state.light.id) { engine.setFx(null); return; }
+  // bản xem trước: hiệu ứng mềm nên vẽ ở độ phân giải thấp cho nhanh
+  const k = Math.min(1, 900 / Math.max(work.width, work.height));
+  const w = Math.max(1, Math.round(work.width * k)), h = Math.max(1, Math.round(work.height * k));
+  if (!fxCanvas || fxCanvas.width !== w || fxCanvas.height !== h) fxCanvas = makeCanvas(w, h);
+  lightTo(fxCanvas);
+}
+(function lightDrag() {
+  let pid = null;
+  const set = (e) => {
+    const r = dom.stage.getBoundingClientRect();
+    state.light.x = Math.min(1.2, Math.max(-0.2, (e.clientX - r.left) / r.width));
+    state.light.y = Math.min(1.2, Math.max(-0.2, (e.clientY - r.top) / r.height));
+    syncLight(); render();
+  };
+  dom.viewport.addEventListener('pointerdown', (e) => {
+    if (ui.tab !== 'light' || !hasImage || !state.light.id || pid !== null) return;
+    if (!dom.frame.contains(e.target)) return;
+    pid = e.pointerId; set(e);
+  });
+  dom.viewport.addEventListener('pointermove', (e) => { if (e.pointerId === pid) set(e); });
+  const up = (e) => { if (e.pointerId === pid) { pid = null; commit(); } };
+  dom.viewport.addEventListener('pointerup', up);
+  dom.viewport.addEventListener('pointercancel', (e) => { if (e.pointerId === pid) pid = null; });
+})();
 function zoomAt(z, cx, cy) {
   // giữ nguyên điểm ảnh đang nằm dưới (cx, cy) (toạ độ trong viewport)
   z = Math.min(ZMAX, Math.max(1, z));
@@ -403,7 +442,7 @@ function animZoomAt(z, cx, cy) {
   let lastTap = null;
   const local = (e) => { const r = vp.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   const active = () => hasImage && !dom.frame.hidden && ui.tab !== 'crop' && dom.sheet.hidden;
-  const overlayMode = () => (ui.tab === 'draw' || ui.tab === 'beauty' ? 'draw' : (ui.tab === 'text' || ui.tab === 'sticker') ? 'select' : 'idle');
+  const overlayMode = () => (ui.tab === 'draw' || ui.tab === 'beauty' || ui.tab === 'light' ? 'draw' : (ui.tab === 'text' || ui.tab === 'sticker') ? 'select' : 'idle');
   const swallow = (e) => { e.stopPropagation(); if (e.cancelable) e.preventDefault(); };
 
   vp.addEventListener('pointerdown', (e) => {
@@ -539,6 +578,7 @@ function setWork(canvas) {
   ctx.drawImage(work, 0, 0, pw, ph);
   engine.setSource(preview, pw, ph);
   engine.setSize(pw, ph);
+  syncLight();
   overlay.setImageSize(work.width, work.height);
   if (retouch) retouch.setImageSize(work.width, work.height);
   layout();
@@ -619,7 +659,8 @@ function restore(snap) {
   if (JSON.stringify([state.geom, state.retouch]) !== prevGeom) rebake();
   overlay.setState(d.o);
   overlay.setImageSize(work.width, work.height);
-  syncLook(); syncCurves(); layout(); render();
+  if (!state.light) state.light = { id: null, amt: 0.7, x: 0.75, y: 0.25 };
+  syncLook(); syncCurves(); syncLight(); layout(); render();
   if (ui.tab === 'crop') openCrop();
   renderPanel(); syncTop();
 }
@@ -838,6 +879,28 @@ const panels = {
       if (l < list.scrollLeft || r > list.scrollLeft + list.clientWidth) list.scrollLeft = l - (list.clientWidth - on.offsetWidth) / 2;
       ui.lookScroll = { group: ui.lookGroup, x: list.scrollLeft };
     });
+  },
+
+  light(p) {
+    const L = state.light;
+    const list = el('<div class="scroll"></div>');
+    const tile = (id, name, inner) => {
+      const b = el(`<button class="look${L.id === id ? ' on' : ''}"></button>`);
+      b.append(inner, el(`<b>${esc(name)}</b>`));
+      b.addEventListener('click', () => {
+        const x = list.scrollLeft;
+        L.id = id; syncLight(); render(); commit(); renderPanel();
+        const nl = $('#panel .scroll'); if (nl) nl.scrollLeft = x;
+      });
+      list.append(b);
+    };
+    tile(null, 'Không', el(`<span class="none">${I.none}</span>`));
+    for (const l of LIGHTS) tile(l.id, l.name, lightThumb(l.id, 74));
+    p.append(list);
+    if (L.id) {
+      p.append(slider({ label: 'Cường độ', min: 0, max: 150, value: Math.round(L.amt * 100), onInput: (v) => { L.amt = v / 100; render(); } }));
+      p.append(el('<div class="note">Kéo ngón tay trên ảnh để dời vị trí nguồn sáng.</div>'));
+    } else p.append(el('<div class="note">Chọn một hiệu ứng: hoàng hôn, bình minh, tia nắng, lóa ống kính…</div>'));
   },
 
   adjust(p) {
@@ -1267,7 +1330,8 @@ async function exportImage(fmt, maxSide) {
   const out = makeCanvas(Math.max(w, Math.round(f.W * k)), Math.max(h, Math.round(f.H * k)));
   try {
     engine.setSource(src, w, h); engine.setSize(w, h);
-    engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl });
+    if (state.light && state.light.id) { const fc = makeCanvas(w, h); lightTo(fc); }
+    engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, fxAmt: state.light && state.light.id ? state.light.amt : 0 });
     const ctx = out.getContext('2d');
     ctx.fillStyle = state.frame.color; ctx.fillRect(0, 0, out.width, out.height);
     const sx = out.width / f.W, sy = out.height / f.H;
