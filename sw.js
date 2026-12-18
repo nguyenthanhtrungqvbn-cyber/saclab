@@ -1,6 +1,6 @@
 ﻿/* Sáº¯c Lab service worker â€” offline support.
    Bump VERSION whenever shipped files change so clients pick up the new build. */
-const VERSION = 'saclab-v12';
+const VERSION = 'saclab-v13';
 
 const CORE = [
   './',
@@ -22,6 +22,7 @@ const CORE = [
   './js/collage.js',
   './js/collage-ui.js',
   './js/decor.js',
+  './js/segment.js',
   './vendor/libraw/libraw.js',
   './vendor/libraw/libraw.wasm',
   './icons/icon-180.png',

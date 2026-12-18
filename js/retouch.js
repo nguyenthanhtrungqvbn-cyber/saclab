@@ -26,6 +26,116 @@ export function applyOp(canvas, op) {
   const ctx = get2d(canvas);
   if (op.type === 'heal') healOp(ctx, W, H, op);
   else if (op.type === 'smooth') smoothOp(ctx, W, H, op);
+  else if (op.type === 'mosaic') mosaicOp(ctx, W, H, op);
+  else if (op.type === 'blur') blurOp(ctx, W, H, op);
+}
+
+/* =====================================================================
+ * Mosaic / blur brushes (che mặt, biển số…)
+ *   { type:'mosaic', r, cell, pts }   { type:'blur', r, amt, pts }
+ * ===================================================================== */
+
+// soft capsule mask along the stroke; returns null if nothing is covered
+function strokeMask(pts, r, W, H, innerFrac) {
+  const np = pts.length >> 1;
+  if (!np) return null;
+  let minx = Infinity, miny = Infinity, maxx = -Infinity, maxy = -Infinity;
+  for (let k = 0; k < np; k++) {
+    const x = pts[2 * k], y = pts[2 * k + 1];
+    if (x < minx) minx = x; if (x > maxx) maxx = x;
+    if (y < miny) miny = y; if (y > maxy) maxy = y;
+  }
+  if (!isFinite(minx + miny + maxx + maxy)) return null;
+  const x0 = clamp(Math.floor(minx - r - 1), 0, W), x1 = clamp(Math.ceil(maxx + r + 1), 0, W);
+  const y0 = clamp(Math.floor(miny - r - 1), 0, H), y1 = clamp(Math.ceil(maxy + r + 1), 0, H);
+  if (x1 <= x0 || y1 <= y0) return null;
+  const w = x1 - x0, h = y1 - y0, mask = new Float32Array(w * h), inner = r * innerFrac;
+  let any = false;
+  const segs = Math.max(1, np - 1);
+  for (let s = 0; s < segs; s++) {
+    const ax = pts[2 * s], ay = pts[2 * s + 1];
+    const bx = np > 1 ? pts[2 * s + 2] : ax, by = np > 1 ? pts[2 * s + 3] : ay;
+    const vx = bx - ax, vy = by - ay, L2 = vx * vx + vy * vy;
+    const sx0 = clamp(Math.floor(Math.min(ax, bx) - r), x0, x1), sx1 = clamp(Math.ceil(Math.max(ax, bx) + r), x0, x1);
+    const sy0 = clamp(Math.floor(Math.min(ay, by) - r), y0, y1), sy1 = clamp(Math.ceil(Math.max(ay, by) + r), y0, y1);
+    for (let y = sy0; y < sy1; y++) {
+      const py = y + 0.5;
+      for (let x = sx0; x < sx1; x++) {
+        const px = x + 0.5;
+        let t = L2 > 0 ? ((px - ax) * vx + (py - ay) * vy) / L2 : 0;
+        t = t < 0 ? 0 : t > 1 ? 1 : t;
+        const ex = px - (ax + t * vx), ey = py - (ay + t * vy), d2 = ex * ex + ey * ey;
+        if (d2 >= r * r) continue;
+        const m = 1 - smoothstep(inner, r, Math.sqrt(d2));
+        const o = (y - y0) * w + (x - x0);
+        if (m > mask[o]) { mask[o] = m; any = true; }
+      }
+    }
+  }
+  return any ? { mask, x0, y0, w, h } : null;
+}
+
+function mosaicOp(ctx, W, H, op) {
+  const r = Math.max(1, +op.r || 0), cell = Math.max(2, Math.round(+op.cell || 0));
+  const M = strokeMask(op.pts || [], r, W, H, 0.85);
+  if (!M) return;
+  // read the box grown to whole cells of a global grid (cells stay aligned across strokes)
+  const gx0 = Math.floor(M.x0 / cell) * cell, gy0 = Math.floor(M.y0 / cell) * cell;
+  const gx1 = Math.min(W, Math.ceil((M.x0 + M.w) / cell) * cell), gy1 = Math.min(H, Math.ceil((M.y0 + M.h) / cell) * cell);
+  const rw = gx1 - gx0, rh = gy1 - gy0;
+  const src = ctx.getImageData(gx0, gy0, rw, rh), d = src.data;
+  const out = ctx.getImageData(M.x0, M.y0, M.w, M.h), o = out.data;
+  for (let cy = 0; cy < rh; cy += cell) {
+    const ch = Math.min(cell, rh - cy);
+    for (let cx = 0; cx < rw; cx += cell) {
+      const cw = Math.min(cell, rw - cx);
+      let s0 = 0, s1 = 0, s2 = 0;
+      for (let y = cy; y < cy + ch; y++) for (let x = cx, k = (y * rw + cx) * 4; x < cx + cw; x++, k += 4) { s0 += d[k]; s1 += d[k + 1]; s2 += d[k + 2]; }
+      const n = cw * ch, a0 = s0 / n, a1 = s1 / n, a2 = s2 / n;
+      for (let y = cy; y < cy + ch; y++) {
+        const my = y + gy0 - M.y0;
+        if (my < 0 || my >= M.h) continue;
+        for (let x = cx; x < cx + cw; x++) {
+          const mx = x + gx0 - M.x0;
+          if (mx < 0 || mx >= M.w) continue;
+          const m = M.mask[my * M.w + mx];
+          if (m <= 0) continue;
+          const k = (my * M.w + mx) * 4;
+          o[k] += m * (a0 - o[k]); o[k + 1] += m * (a1 - o[k + 1]); o[k + 2] += m * (a2 - o[k + 2]);
+        }
+      }
+    }
+  }
+  ctx.putImageData(out, M.x0, M.y0);
+}
+
+function blurOp(ctx, W, H, op) {
+  const r = Math.max(1, +op.r || 0), br = Math.max(1, Math.round(+op.amt || 0));
+  const M = strokeMask(op.pts || [], r, W, H, 0.55);
+  if (!M) return;
+  const mg = br * 3;
+  const rx0 = clamp(M.x0 - mg, 0, W), ry0 = clamp(M.y0 - mg, 0, H);
+  const rx1 = clamp(M.x0 + M.w + mg, 0, W), ry1 = clamp(M.y0 + M.h + mg, 0, H);
+  const rw = rx1 - rx0, rh = ry1 - ry0, N = rw * rh;
+  const d = ctx.getImageData(rx0, ry0, rw, rh).data;
+  const out = ctx.getImageData(M.x0, M.y0, M.w, M.h), o = out.data;
+  const a = new Float32Array(N), b = new Float32Array(N), tmp = new Float32Array(N), col = new Float64Array(rw);
+  for (let c = 0; c < 3; c++) {
+    for (let i = 0, k = c; i < N; i++, k += 4) a[i] = d[k];
+    boxFilter(a, b, tmp, col, rw, rh, br);   // 3 box passes ≈ gaussian
+    boxFilter(b, a, tmp, col, rw, rh, br);
+    boxFilter(a, b, tmp, col, rw, rh, br);
+    for (let y = 0; y < M.h; y++) {
+      const ry = y + M.y0 - ry0;
+      for (let x = 0; x < M.w; x++) {
+        const m = M.mask[y * M.w + x];
+        if (m <= 0) continue;
+        const k = (y * M.w + x) * 4 + c;
+        o[k] += m * (b[ry * rw + x + M.x0 - rx0] - o[k]);
+      }
+    }
+  }
+  ctx.putImageData(out, M.x0, M.y0);
 }
 
 export function applyOps(canvas, ops) {
@@ -40,13 +150,16 @@ export function transformOps(ops, m) {
     if (op.type === 'heal') {
       return { ...op, x: a * op.x + c * op.y + e, y: b * op.x + d * op.y + f, r: op.r * s };
     }
-    if (op.type === 'smooth') {
+    if (op.pts) {
       const p = op.pts || [], q = new Array(p.length);
       for (let i = 0; i + 1 < p.length; i += 2) {
         q[i] = a * p[i] + c * p[i + 1] + e;
         q[i + 1] = b * p[i] + d * p[i + 1] + f;
       }
-      return { ...op, r: op.r * s, pts: q };
+      const o = { ...op, r: op.r * s, pts: q };
+      if (op.cell != null) o.cell = op.cell * s;
+      if (op.amt != null) o.amt = op.amt * s;
+      return o;
     }
     return { ...op };
   });
@@ -434,6 +547,8 @@ function boxFilter(src, dst, tmp, col, w, h, rad) {
  * ===================================================================== */
 
 const HL = 'rgba(245,184,61,.35)';
+const MODES = ['heal', 'smooth', 'mosaic', 'blur'];
+const STROKE = ['smooth', 'mosaic', 'blur'];
 const ACCENT = '#f5b83d';
 
 export class RetouchTool {
@@ -442,7 +557,7 @@ export class RetouchTool {
     this.onOp = onOp || (() => {});
     this.mode = 'off';
     this.imgW = 0; this.imgH = 0;
-    this.brush = { heal: { size: 0.02, strength: 1 }, smooth: { size: 0.05, strength: 0.6 } };
+    this.brush = { heal: { size: 0.02, strength: 1 }, smooth: { size: 0.05, strength: 0.6 }, mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 } };
     this.g = null;          // active gesture
     this.cursor = null;     // {x,y} image px for outline
     this.flashUntil = 0;
@@ -501,7 +616,7 @@ export class RetouchTool {
   }
 
   setMode(mode) {
-    const m = mode === 'heal' || mode === 'smooth' ? mode : 'off';
+    const m = MODES.includes(mode) ? mode : 'off';
     if (this.g) this._abort();
     this.mode = m;
     const on = m !== 'off';
@@ -518,7 +633,7 @@ export class RetouchTool {
   // { size, strength, mode? } — applies to `mode` if given, else to the current mode
   // (or to 'smooth' while off if size not specified for heal).
   setBrush({ size, strength, mode } = {}) {
-    const key = mode === 'heal' || mode === 'smooth' ? mode : this.mode === 'heal' ? 'heal' : this.mode === 'smooth' ? 'smooth' : null;
+    const key = MODES.includes(mode) ? mode : MODES.includes(this.mode) ? this.mode : null;
     const targets = key ? [key] : ['smooth'];
     let sizeChanged = false;
     for (const k of targets) {
@@ -601,7 +716,7 @@ export class RetouchTool {
     const r = this._radiusPx();
     this.g = {
       id: e.pointerId, mode: this.mode, r,
-      strength: this.brush.smooth.strength,
+      strength: (this.brush[this.mode] || this.brush.smooth).strength,
       sx: e.clientX, sy: e.clientY, moved: 0,
       start: p, pts: [p.x, p.y], last: p,
     };
@@ -622,7 +737,7 @@ export class RetouchTool {
     g.moved = Math.max(g.moved, Math.hypot(e.clientX - g.sx, e.clientY - g.sy));
     this.cursor = p;
     g.last = p;
-    if (g.mode === 'smooth') {
+    if (STROKE.includes(g.mode)) {
       const n = g.pts.length;
       if (Math.hypot(p.x - g.pts[n - 2], p.y - g.pts[n - 1]) >= g.r * 0.25) g.pts.push(p.x, p.y);
     }
@@ -642,11 +757,14 @@ export class RetouchTool {
         this._loop();
         this.onOp(op);
       }
-    } else if (g.mode === 'smooth') {
+    } else if (STROKE.includes(g.mode)) {
       const pts = g.pts.slice();
       const n = pts.length, l = g.last;
       if (l && (l.x !== pts[n - 2] || l.y !== pts[n - 1]) && Math.hypot(l.x - pts[n - 2], l.y - pts[n - 1]) > 0.5) pts.push(l.x, l.y);
-      this.onOp({ type: 'smooth', r: g.r, strength: g.strength, pts });
+      const side = Math.min(this.imgW, this.imgH);
+      if (g.mode === 'smooth') this.onOp({ type: 'smooth', r: g.r, strength: g.strength, pts });
+      else if (g.mode === 'mosaic') this.onOp({ type: 'mosaic', r: g.r, cell: Math.max(3, (0.008 + g.strength * 0.035) * side), pts });
+      else this.onOp({ type: 'blur', r: g.r, amt: Math.max(2, (0.004 + g.strength * 0.03) * side), pts });
     }
     this._draw();
   }
@@ -692,7 +810,7 @@ export class RetouchTool {
     const px = (cv.width / Math.max(1, cv.clientWidth)) / Math.max(1e-3, vis); // canvas px per screen px
 
     const g = this.g;
-    if (g && g.mode === 'smooth') {
+    if (g && STROKE.includes(g.mode)) {
       ctx.save();
       ctx.scale(sx, sy);
       ctx.strokeStyle = HL; ctx.fillStyle = HL;
