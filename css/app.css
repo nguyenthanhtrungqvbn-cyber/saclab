@@ -206,3 +206,7 @@ input[type=range]::-moz-range-thumb { width: 24px; height: 24px; border-radius: 
 .cmp-tag.r { right: 10px; }
 
 #tabs::-webkit-scrollbar { display: none; }
+
+.ai-btn { width: 100%; padding: 13px 14px; border-radius: 14px; font-weight: 700; font-size: 15px; color: #1a1205;
+  background: linear-gradient(100deg, #ffd27a, #f5b83d 45%, #ff8a6a); box-shadow: 0 4px 16px rgba(245,184,61,.25); }
+.ai-btn:active { transform: scale(.98); }

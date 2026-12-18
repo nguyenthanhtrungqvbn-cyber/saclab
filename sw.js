@@ -1,6 +1,6 @@
 ﻿/* Sáº¯c Lab service worker â€” offline support.
    Bump VERSION whenever shipped files change so clients pick up the new build. */
-const VERSION = 'saclab-v9';
+const VERSION = 'saclab-v10';
 
 const CORE = [
   './',
@@ -17,6 +17,8 @@ const CORE = [
   './js/exif.js',
   './js/retouch.js',
   './js/light.js',
+  './js/reshape.js',
+  './js/face.js',
   './vendor/libraw/libraw.js',
   './vendor/libraw/libraw.wasm',
   './icons/icon-180.png',
@@ -40,10 +42,13 @@ self.addEventListener('install', (event) => {
   })());
 });
 
+// Mô hình AI (~19 MB): tải một lần khi dùng, giữ qua các bản cập nhật
+const AI_CACHE = 'saclab-ai-mediapipe-1.4.0';
+
 self.addEventListener('activate', (event) => {
   event.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.filter((k) => k !== VERSION).map((k) => caches.delete(k)));
+    await Promise.all(keys.filter((k) => k !== VERSION && k !== AI_CACHE).map((k) => caches.delete(k)));
     await self.clients.claim();
   })());
 });
@@ -71,6 +76,18 @@ self.addEventListener('fetch', (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
   if (req.headers.has('range')) return; // let the browser handle partial requests
+
+  if (url.pathname.includes('/vendor/mediapipe/')) {
+    event.respondWith((async () => {
+      const cache = await caches.open(AI_CACHE);
+      const hit = await cache.match(req, { ignoreSearch: true });
+      if (hit) return hit;
+      const res = await fetch(req);
+      if (res.ok) await cache.put(req, res.clone());
+      return res;
+    })());
+    return;
+  }
 
   const isNav = req.mode === 'navigate';
 

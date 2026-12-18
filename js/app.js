@@ -2,6 +2,7 @@ import { createEngine, DEFAULT_PARAMS } from './engine.js';
 import { LOOKS, LOOK_GROUPS, getLookLut, parseCube, applyLutToImageData } from './looks.js';
 import { Overlay } from './overlay.js';
 import { CropTool, bakeTransform } from './crop.js';
+import { FACE_PARAMS, AUTO_BEAUTY, isNeutral, applyFace } from './reshape.js';
 import { LIGHTS, drawLight, lightThumb } from './light.js';
 import { RetouchTool, applyOp, applyOps, transformOps } from './retouch.js';
 
@@ -82,6 +83,7 @@ const newState = () => ({
   geom: null,
   retouch: [],
   light: { id: null, amt: 0.7, x: 0.75, y: 0.25 },
+  face: null,
 });
 let state = newState();
 const ui = {
@@ -90,10 +92,11 @@ const ui = {
   textStyle: { color: '#ffffff', font: 'sans', weight: 700, stroke: null, bg: null, align: 'center' },
   brush: { type: 'pen', color: '#ffffff', size: 0.012, opacity: 1, eraser: false },
   save: { fmt: 'jpg95', size: 0 },
-  beautyMode: 'heal',
+  beautyMode: 'face',
   beautyBrush: { heal: { size: 0.02 }, smooth: { size: 0.05, strength: 0.6 } },
 };
 let original = null, work = null, preview = null;
+let base = null; // ảnh sau cắt xoay + xoá mụn, trước khi chỉnh dáng mặt
 let engine, overlay, retouch = null, crop = null;
 let comparing = false, hasImage = false;
 const customLooks = [];
@@ -565,7 +568,7 @@ function setSplit(v) {
 })();
 
 function setWork(canvas) {
-  if (work && work !== original && work !== canvas) freeCanvas(work);
+  if (work && work !== original && work !== canvas && work !== base) freeCanvas(work);
   work = canvas;
   freeCanvas(previewHi); previewHi = null; hiActive = false;
   view.z = 1; view.tx = 0; view.ty = 0;
@@ -586,24 +589,109 @@ function setWork(canvas) {
   renderNow();
 }
 function rebake() {
-  let base;
-  if (state.geom) base = bakeTransform(original, state.geom, 1);
-  else if (state.retouch.length) { base = makeCanvas(original.width, original.height); base.getContext('2d').drawImage(original, 0, 0); }
-  else base = original;
-  if (state.retouch.length) applyOps(base, state.retouch);
-  setWork(base);
+  let b;
+  if (state.geom) b = bakeTransform(original, state.geom, 1);
+  else if (state.retouch.length) { b = makeCanvas(original.width, original.height); b.getContext('2d').drawImage(original, 0, 0); }
+  else b = original;
+  if (state.retouch.length) applyOps(b, state.retouch);
+  const old = base;
+  base = b;
+  let w = b;
+  if (faceOn()) {
+    if (faceReady()) w = applyFace(b, faceInfo.faces, state.face);
+    else setTimeout(() => ensureFaces().then((ok) => ok && faceOn() && applyFaceFull()), 0);
+  }
+  setWork(w);
+  if (old && old !== original && old !== base && old !== work) freeCanvas(old);
 }
-// Một thao tác làm đẹp mới: áp thẳng lên ảnh đang sửa rồi làm mới bản xem trước
-function addRetouch(op) {
-  if (!hasImage) return;
-  if (work === original) { const c = makeCanvas(work.width, work.height); c.getContext('2d').drawImage(work, 0, 0); work = c; }
-  applyOp(work, op);
-  state.retouch.push(op);
+// Đổi ảnh đang sửa mà không đặt lại khung nhìn
+function replaceWork(c) {
+  if (work && work !== original && work !== base && work !== c) freeCanvas(work);
+  work = c;
   for (const pv of [preview, previewHi]) {
     if (!pv) continue;
-    const c = pv.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(work, 0, 0, pv.width, pv.height);
+    const x = pv.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(work, 0, 0, pv.width, pv.height);
   }
-  useSource(); renderNow(); commit();
+  useSource(); renderNow();
+}
+// Một thao tác làm đẹp mới: áp lên ảnh nền rồi làm mới bản xem trước
+function addRetouch(op) {
+  if (!hasImage) return;
+  if (base === original || !base) {
+    const c = makeCanvas(original.width, original.height); c.getContext('2d').drawImage(base || original, 0, 0);
+    if (work === base) work = c;
+    base = c;
+  }
+  applyOp(base, op);
+  state.retouch.push(op);
+  previewBase = null;
+  replaceWork(faceOn() && faceReady() ? applyFace(base, faceInfo.faces, state.face) : base);
+  commit();
+}
+
+/* ---------- Chỉnh dáng mặt bằng AI (nhận diện khuôn mặt trên máy) ---------- */
+let faceInfo = { key: null, faces: null }, facePending = null, previewBase = null;
+const faceKey = () => (original ? original.width + 'x' + original.height : '') + JSON.stringify(state.geom);
+const faceOn = () => !!(state.face && !isNeutral(state.face));
+const faceReady = () => faceInfo.key === faceKey() && !!faceInfo.faces;
+function ensureFaces() {
+  if (!hasImage) return Promise.resolve(false);
+  if (faceReady()) return Promise.resolve(faceInfo.faces.length > 0);
+  if (facePending) return facePending;
+  const key = faceKey(), src = base || work;
+  facePending = (async () => {
+    try {
+      busy('Đang tải mô hình AI…');
+      const F = await import('./face.js');
+      await F.loadFaceModel((p, label) => busy(`${label || 'Đang tải mô hình AI'} ${Math.round(p * 100)}%`));
+      busy('Đang nhận diện khuôn mặt…');
+      await new Promise((r) => setTimeout(r, 30));
+      const faces = await F.detectFaces(src);
+      faceInfo = { key, faces };
+      if (!faces.length) toast('Không tìm thấy khuôn mặt nào trong ảnh.', 3000);
+      return faces.length > 0;
+    } catch (e) {
+      console.error(e);
+      toast(e && e.message ? e.message : 'Không tải được mô hình nhận diện khuôn mặt.', 4000);
+      return false;
+    } finally { busy(); facePending = null; }
+  })();
+  return facePending;
+}
+// xem trước nhanh trên ảnh thu nhỏ khi kéo thanh trượt
+let faceRaf = 0;
+function previewFace() {
+  if (faceRaf || !faceReady()) return;
+  faceRaf = requestAnimationFrame(async () => {
+    faceRaf = 0;
+    const F = await import('./face.js');
+    const k = preview.width / base.width;
+    if (!previewBase || previewBase.width !== preview.width) {
+      previewBase = makeCanvas(preview.width, preview.height);
+      const x = previewBase.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(base, 0, 0, preview.width, preview.height);
+    }
+    const out = faceOn() ? applyFace(previewBase, F.scaleFaces(faceInfo.faces, k), state.face) : previewBase;
+    preview.getContext('2d').drawImage(out, 0, 0);
+    if (out !== previewBase) freeCanvas(out);
+    hiActive = false;
+    engine.setSource(preview, preview.width, preview.height); engine.setSize(preview.width, preview.height); syncLight();
+    renderNow();
+  });
+}
+function applyFaceFull() {
+  if (!faceReady()) return;
+  busy('Đang làm đẹp…');
+  setTimeout(() => {
+    try { replaceWork(faceOn() ? applyFace(base, faceInfo.faces, state.face) : base); }
+    finally { busy(); }
+  }, 30);
+}
+async function autoBeauty() {
+  if (!hasImage) return;
+  if (!(await ensureFaces())) return;
+  state.face = { ...AUTO_BEAUTY };
+  applyFaceFull(); commit(); renderPanel();
+  toast('Đã làm đẹp tự động. Kéo từng thanh để chỉnh thêm.');
 }
 
 /* ---------- Ảnh thu nhỏ màu phim ---------- */
@@ -652,11 +740,12 @@ function commit() {
 let commitTimer;
 function commitSoon() { clearTimeout(commitTimer); commitTimer = setTimeout(commit, 350); }
 function restore(snap) {
-  const prevGeom = JSON.stringify([state.geom, state.retouch]);
+  const prevGeom = JSON.stringify([state.geom, state.retouch, state.face]);
   const d = JSON.parse(snap);
   state = d.s;
   if (!state.retouch) state.retouch = [];
-  if (JSON.stringify([state.geom, state.retouch]) !== prevGeom) rebake();
+  if (state.face === undefined) state.face = null;
+  if (JSON.stringify([state.geom, state.retouch, state.face]) !== prevGeom) { previewBase = null; rebake(); }
   overlay.setState(d.o);
   overlay.setImageSize(work.width, work.height);
   if (!state.light) state.light = { id: null, amt: 0.7, x: 0.75, y: 0.25 };
@@ -720,6 +809,7 @@ function startWith(canvas, info) {
   original = canvas;
   hasImage = true;
   state = newState();
+  faceInfo = { key: null, faces: null }; previewBase = null; base = null;
   ui.exifFound = !!(info && (info.camera || info.shot || info.date));
   if (info) Object.assign(state.frame.info, info);
   if (!state.frame.info.camera && /iPhone/.test(navigator.userAgent)) state.frame.info.camera = 'iPhone';
@@ -728,6 +818,7 @@ function startWith(canvas, info) {
   dom.empty.hidden = true; dom.frame.hidden = false; dom.panel.hidden = false; dom.tabs.hidden = false;
   if (ui.tab === 'crop') closeCrop(), ui.tab = 'looks';
   syncLook(); syncCurves();
+  base = original;
   setWork(original);
   history = []; hIndex = -1; commit();
   setTab(ui.tab);
@@ -1036,14 +1127,41 @@ const panels = {
   },
 
   beauty(p) {
-    const m = ui.beautyMode, br = ui.beautyBrush[m];
+    const m = ui.beautyMode, br = ui.beautyBrush[m] || ui.beautyBrush.heal;
+    const ai = el('<button class="ai-btn">✨ Tự động làm đẹp (AI)</button>');
+    ai.addEventListener('click', autoBeauty);
+    p.append(ai, gap());
     const seg = el('<div class="seg"></div>');
-    for (const [k, name] of [['heal', 'Xoá mụn'], ['smooth', 'Làm mịn da']]) {
+    for (const [k, name] of [['face', 'Khuôn mặt'], ['heal', 'Xoá mụn'], ['smooth', 'Làm mịn da']]) {
       const b = el(`<button class="${m === k ? 'on' : ''}">${name}</button>`);
-      b.addEventListener('click', () => { ui.beautyMode = k; retouch.setMode(k); retouch.setBrush({ mode: k, ...ui.beautyBrush[k] }); renderPanel(); });
+      b.addEventListener('click', () => {
+        ui.beautyMode = k;
+        if (k === 'face') retouch.setMode('off'); else { retouch.setMode(k); retouch.setBrush({ mode: k, ...ui.beautyBrush[k] }); }
+        renderPanel();
+      });
       seg.append(b);
     }
     p.append(seg, gap());
+    if (m === 'face') {
+      const f = state.face || {};
+      for (const d of FACE_PARAMS) {
+        p.append(slider({
+          label: d.label, min: d.min, max: d.max, value: Math.round(f[d.key] || 0),
+          onInput: (v) => {
+            if (!state.face) state.face = Object.fromEntries(FACE_PARAMS.map((q) => [q.key, 0]));
+            state.face[d.key] = v;
+            if (faceReady()) previewFace(); else ensureFaces().then((ok) => ok && previewFace());
+          },
+          onChange: () => { ensureFaces().then((ok) => { if (ok) { applyFaceFull(); commit(); } }); },
+        }));
+      }
+      const row = el('<div class="row"></div>');
+      const off = el('<button class="chip">Bỏ chỉnh mặt</button>');
+      off.addEventListener('click', () => { state.face = null; replaceWork(base); commit(); renderPanel(); });
+      row.append(off, el('<span class="note" style="flex:1;padding:0">Lần đầu dùng sẽ tải mô hình AI khoảng 19 MB, sau đó chạy ngay trên máy, không cần mạng.</span>'));
+      p.append(gap(), row);
+      return;
+    }
     const push = () => retouch.setBrush({ mode: m, ...br });
     p.append(slider({ label: 'Cỡ cọ', min: 1, max: 100, value: Math.round(br.size / (m === 'heal' ? 0.08 : 0.15) * 100), onInput: (v) => { br.size = Math.max(0.004, v / 100 * (m === 'heal' ? 0.08 : 0.15)); push(); }, onChange: () => {} }));
     if (m === 'smooth') p.append(slider({ label: 'Độ mạnh', min: 0, max: 100, value: Math.round(br.strength * 100), onInput: (v) => { br.strength = v / 100; push(); }, onChange: () => {} }));
@@ -1191,7 +1309,7 @@ function setTab(tab) {
   if (ui.tab === 'crop' && tab !== 'crop') closeCrop();
   ui.tab = tab;
   for (const b of dom.tabs.children) b.classList.toggle('on', b.dataset.tab === tab);
-  if (retouch) { retouch.setMode(tab === 'beauty' ? ui.beautyMode : 'off'); if (tab === 'beauty') retouch.setBrush({ mode: ui.beautyMode, ...ui.beautyBrush[ui.beautyMode] }); }
+  if (retouch) { const bm = tab === 'beauty' && ui.beautyMode !== 'face' ? ui.beautyMode : 'off'; retouch.setMode(bm); if (bm !== 'off') retouch.setBrush({ mode: bm, ...ui.beautyBrush[bm] }); }
   overlay.setMode(tab === 'draw' ? 'draw' : (tab === 'text' || tab === 'sticker') ? 'select' : 'idle');
   if (tab === 'draw') overlay.setBrush({ ...ui.brush });
   if (tab === 'crop') openCrop();
@@ -1425,9 +1543,10 @@ function init() {
   $('#btnSave').addEventListener('click', () => { if (ui.tab === 'crop') setTab('looks'); clearTimeout(commitTimer); commit(); saveSheet(); });
   dom.sheet.addEventListener('click', (e) => { if (e.target === dom.sheet) closeSheet(); });
   $('#btnReset').addEventListener('click', () => {
-    const keep = state.geom;
-    state = newState(); state.geom = keep;
-    syncLook(); syncCurves(); layout(); render(); commit(); renderPanel();
+    const keep = state.geom, keepR = state.retouch, hadFace = faceOn();
+    state = newState(); state.geom = keep; state.retouch = keepR;
+    if (hadFace) replaceWork(base);
+    syncLook(); syncCurves(); syncLight(); layout(); render(); commit(); renderPanel();
     toast('Đã đặt lại màu và thông số. Phần cắt, chữ, hình vẽ được giữ nguyên.', 3200);
   });
 
