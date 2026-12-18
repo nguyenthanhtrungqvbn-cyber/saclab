@@ -76,7 +76,7 @@ const newState = () => ({
   params: { ...DEFAULT_PARAMS }, lookId: null, lookAmt: 1,
   curves: { rgb: idCurve(), r: idCurve(), g: idCurve(), b: idCurve() },
   hsl: Array.from({ length: 8 }, () => [0, 0, 0]),
-  frame: { size: 0, color: '#ffffff', square: false, mode: 'border', shotOn: true, info: { camera: '', lens: '', shot: '', date: '', place: '' } },
+  frame: { size: 0, color: '#ffffff', square: false, mode: 'border', shotOn: true, info: { camera: '', lens: '', shot: '', date: '', place: '', extra: [] } },
   geom: null,
   retouch: [],
 });
@@ -227,7 +227,9 @@ function drawInfoBar(ctx, x, y, w, h) {
     ctx.fillText(fitText(ctx, cam, half), x + pad, mid - h * 0.04);
   }
   ctx.fillStyle = c2; ctx.font = `400 ${small}px ${font}`;
-  if (info.lens) ctx.fillText(fitText(ctx, info.lens, half), x + pad, mid + h * 0.26);
+  const extras = (info.extra || []).filter((e) => e.value && e.value.trim()).map((e) => (e.label && e.label.trim() ? `${e.label.trim()}: ${e.value.trim()}` : e.value.trim()));
+  const left2 = [info.lens, ...extras].filter(Boolean).join('  ·  ');
+  if (left2) ctx.fillText(fitText(ctx, left2, half), x + pad, mid + h * 0.26);
   // phải: thông số + ngày giờ, địa điểm
   ctx.textAlign = 'right';
   ctx.fillStyle = c1; ctx.font = `600 ${big}px ${font}`;
@@ -260,6 +262,54 @@ function fmtGps(g) {
   if (!g) return '';
   const f = (v, p, n) => `${Math.abs(v).toFixed(4)}°${v >= 0 ? p : n}`;
   return `${f(g.lat, 'N', 'S')} ${f(g.lon, 'E', 'W')}`;
+}
+// Khối chữ thông tin máy dạng nhãn dán: kéo, chụm để phóng to, xoay được
+function infoBlockURL() {
+  const fr = state.frame, info = fr.info;
+  const font = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "Segoe UI", Roboto, sans-serif';
+  const extras = (info.extra || []).filter((e) => e.value && e.value.trim()).map((e) => (e.label && e.label.trim() ? `${e.label.trim()}: ${e.value.trim()}` : e.value.trim()));
+  const lines = [];
+  lines.push({ pre: fr.shotOn ? 'Shot on ' : '', main: info.camera || 'Sắc Lab', size: 64, weight: 700 });
+  if (info.shot) lines.push({ main: info.shot, size: 44, weight: 600 });
+  const l3 = [info.lens, ...extras].filter(Boolean).join('  ·  ');
+  if (l3) lines.push({ main: l3, size: 36, weight: 400 });
+  const l4 = [info.date, info.place].filter(Boolean).join('  ·  ');
+  if (l4) lines.push({ main: l4, size: 36, weight: 400 });
+  const m = document.createElement('canvas').getContext('2d');
+  let W = 0, H = 0;
+  for (const l of lines) {
+    m.font = `400 ${l.size}px ${font}`; const pw = l.pre ? m.measureText(l.pre).width : 0;
+    m.font = `${l.weight} ${l.size}px ${font}`; l.pw = pw; l.w = pw + m.measureText(l.main).width;
+    W = Math.max(W, l.w); H += l.size * 1.35;
+  }
+  const pad = 24, c = makeCanvas(Math.ceil(W + pad * 2), Math.ceil(H + pad * 2)), x = c.getContext('2d');
+  x.textBaseline = 'top';
+  x.shadowColor = 'rgba(0,0,0,.55)'; x.shadowBlur = 10; x.shadowOffsetY = 2;
+  let y = pad;
+  lines.forEach((l, i) => {
+    x.fillStyle = i === 0 ? '#ffffff' : 'rgba(255,255,255,.88)';
+    if (l.pre) { x.font = `400 ${l.size}px ${font}`; x.fillText(l.pre, pad, y); }
+    x.font = `${l.weight} ${l.size}px ${font}`; x.fillText(l.main, pad + l.pw, y);
+    y += l.size * 1.35;
+  });
+  return c.toDataURL('image/png');
+}
+function placeInfoOnPhoto() {
+  if (!hasImage) return;
+  const src = infoBlockURL();
+  let keep = null;
+  if (ui.infoSticker) {
+    const st = overlay.getState();
+    const old = (st.items || []).find((it) => it.src === ui.infoSticker);
+    if (old) { keep = { x: old.x, y: old.y, rot: old.rot, scale: old.scale, size: old.size }; st.items = st.items.filter((it) => it !== old); overlay.setState(st); }
+  }
+  setTab('sticker');
+  overlay.addSticker(src);
+  const short = Math.min(work.width, work.height);
+  overlay.updateSelected(keep || { size: short * 0.6, y: work.height * 0.82, x: work.width * 0.5 });
+  ui.infoSticker = src;
+  commit();
+  toast('Kéo để di chuyển, chụm hai ngón hoặc kéo góc để phóng to, thu nhỏ.', 3500);
 }
 async function infoFromFile(file) {
   try {
@@ -941,23 +991,56 @@ const panels = {
   frame(p) {
     const fr = state.frame;
     const seg = el('<div class="seg"></div>');
-    for (const [k, name] of [['border', 'Viền'], ['info', 'Thông tin máy']]) {
+    for (const [k, name] of [['border', 'Viền'], ['info', 'Thông tin máy'], ['float', 'Chữ trên ảnh']]) {
       const b = el(`<button class="${fr.mode === k ? 'on' : ''}">${name}</button>`);
       b.addEventListener('click', () => { fr.mode = k; if (k === 'info' && fr.color === '#111111' && false) fr.color = '#ffffff'; layout(); commit(); renderPanel(); });
       seg.append(b);
     }
     p.append(seg, gap());
-    if (fr.mode === 'info') {
+    if (fr.mode === 'info' || fr.mode === 'float') {
       const fields = [['camera', 'Máy', 'iPhone 14 Pro Max'], ['lens', 'Ống kính', '24mm f/1.78'], ['shot', 'Thông số', '24mm  f/1.8  1/125s  ISO 100'], ['date', 'Ngày giờ', '2026.12.18 09:41'], ['place', 'Địa điểm', 'Hà Nội']];
-      const k = ui.infoField || 'camera';
-      p.append(chips(fields.map((f) => [f[1], f[0]]), (f) => f[1] === k, (f) => { ui.infoField = f[1]; renderPanel(); }), gap());
-      const cur = fields.find((f) => f[0] === k);
-      const row = el(`<div class="row"><input class="field" id="infoIn" enterkeyhint="done" placeholder="${esc(cur[2])}" value="${esc(fr.info[k] || '')}"></div>`);
-      const inp = $('input', row);
-      inp.addEventListener('input', () => { fr.info[k] = inp.value; layout(); });
-      inp.addEventListener('change', () => commit());
-      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
-      p.append(row, gap());
+      if (!fr.info.extra) fr.info.extra = [];
+      let k = ui.infoField || 'camera';
+      const xi = /^x\d+$/.test(k) ? +k.slice(1) : -1;
+      if (xi >= fr.info.extra.length) k = ui.infoField = 'camera';
+      const row0 = chips(fields.map((f) => [f[1], f[0]]), (f) => f[1] === k, (f) => { ui.infoField = f[1]; renderPanel(); });
+      fr.info.extra.forEach((x, i) => {
+        const b = el(`<button class="chip${k === 'x' + i ? ' on' : ''}">${esc(x.label || 'Mục ' + (i + 1))}</button>`);
+        b.addEventListener('click', () => { ui.infoField = 'x' + i; renderPanel(); });
+        row0.append(b);
+      });
+      const addB = el('<button class="chip solid">+ Thêm mục</button>');
+      addB.addEventListener('click', () => {
+        fr.info.extra.push({ label: '', value: '' });
+        ui.infoField = 'x' + (fr.info.extra.length - 1);
+        commit(); renderPanel();
+        requestAnimationFrame(() => { const i = $('#infoLabel'); if (i) i.focus(); });
+      });
+      row0.prepend(addB);
+      p.append(row0, gap());
+      if (/^x\d+$/.test(k)) {
+        const i = +k.slice(1), x = fr.info.extra[i];
+        const row = el(`<div class="row"><input class="field" id="infoLabel" style="flex:0 0 34%" enterkeyhint="next" placeholder="Tên mục" value="${esc(x.label)}"><input class="field" id="infoIn" enterkeyhint="done" placeholder="Nội dung, ví dụ Classic Chrome" value="${esc(x.value)}"><button class="chip danger" style="height:40px">Xoá</button></div>`);
+        const [li, vi] = row.querySelectorAll('input');
+        li.addEventListener('input', () => { x.label = li.value; layout(); });
+        vi.addEventListener('input', () => { x.value = vi.value; layout(); });
+        for (const inp of [li, vi]) { inp.addEventListener('change', () => commit()); inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') (inp === li ? vi.focus() : inp.blur()); }); }
+        $('button', row).addEventListener('click', () => { fr.info.extra.splice(i, 1); ui.infoField = 'camera'; layout(); commit(); renderPanel(); });
+        p.append(row, gap());
+      } else {
+        const cur = fields.find((f) => f[0] === k);
+        const row = el(`<div class="row"><input class="field" id="infoIn" enterkeyhint="done" placeholder="${esc(cur[2])}" value="${esc(fr.info[k] || '')}"></div>`);
+        const inp = $('input', row);
+        inp.addEventListener('input', () => { fr.info[k] = inp.value; layout(); });
+        inp.addEventListener('change', () => commit());
+        inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
+        p.append(row, gap());
+      }
+      if (fr.mode === 'float') {
+        const put = el('<div class="row"><button class="chip solid" style="height:40px;flex:1">Đặt lên ảnh / cập nhật</button></div>');
+        $('button', put).addEventListener('click', placeInfoOnPhoto);
+        p.append(put, gap());
+      }
       const opts = el('<div class="scroll"></div>');
       const so = el(`<button class="chip${fr.shotOn ? ' on' : ''}">Shot on</button>`);
       so.addEventListener('click', () => { fr.shotOn = !fr.shotOn; layout(); commit(); renderPanel(); });
@@ -986,7 +1069,7 @@ function markDirty() {
 }
 function renderPanel() {
   if (!hasImage) return;
-  const keepFocus = document.activeElement && (document.activeElement.id === 'txt' || document.activeElement.id === 'infoIn');
+  const keepFocus = document.activeElement && (document.activeElement.id === 'txt' || document.activeElement.id === 'infoIn' || document.activeElement.id === 'infoLabel');
   if (keepFocus) return; // đang gõ chữ: không dựng lại để khỏi mất bàn phím
   dom.panel.textContent = '';
   panels[ui.tab](dom.panel);
