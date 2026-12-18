@@ -3,6 +3,7 @@ import { LOOKS, LOOK_GROUPS, getLookLut, parseCube, applyLutToImageData } from '
 import { Overlay } from './overlay.js';
 import { CropTool, bakeTransform } from './crop.js';
 import { FACE_PARAMS, AUTO_BEAUTY, isNeutral, applyFace } from './reshape.js';
+import { DECOR_GROUPS, DECORS, decorGeom, drawDecorUnder, drawDecorOver, applyClip, decorThumb } from './decor.js';
 import { LIGHTS, drawLight, lightThumb } from './light.js';
 import { RetouchTool, applyOp, applyOps, transformOps } from './retouch.js';
 
@@ -79,7 +80,7 @@ const newState = () => ({
   params: { ...DEFAULT_PARAMS }, lookId: null, lookAmt: 1,
   curves: { rgb: idCurve(), r: idCurve(), g: idCurve(), b: idCurve() },
   hsl: Array.from({ length: 8 }, () => [0, 0, 0]),
-  frame: { size: 0, color: '#ffffff', square: false, mode: 'border', shotOn: true, info: { camera: '', lens: '', shot: '', date: '', place: '', extra: [] } },
+  frame: { size: 0, color: '#ffffff', square: false, mode: 'border', decor: null, decorText: '', shotOn: true, info: { camera: '', lens: '', shot: '', date: '', place: '', extra: [] } },
   geom: null,
   retouch: [],
   light: { id: null, amt: 0.7, x: 0.75, y: 0.25 },
@@ -181,6 +182,12 @@ function render() { if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0;
 
 function frameGeom(w, h) {
   const fr = state.frame;
+  if (fr.mode === 'decor' && fr.decor) {
+    // tính khung trên ảnh chuẩn hoá cạnh dài 1600 px rồi quy về kích thước ảnh thật
+    const q = 1600 / Math.max(w, h);
+    const g = decorGeom(fr.decor, Math.round(w * q), Math.round(h * q)), k = 1 / q;
+    return { W: g.W * k, H: g.H * k, x: g.x * k, y: g.y * k, pw: g.w * k, ph: g.h * k, bar: null, decor: g };
+  }
   if (fr.mode === 'info') {
     const m = Math.min(w, h), L = Math.max(w, h);
     const b = Math.round(Math.max(fr.size, 0.018) * m);
@@ -196,6 +203,34 @@ function frameGeom(w, h) {
 /* ---------- Khung thông tin máy chụp ---------- */
 const infoCanvas = el('<canvas class="infobar" hidden></canvas>');
 dom.frame.append(infoCanvas);
+/* ---------- Khung trang trí ---------- */
+const decorUnder = el('<canvas class="decor-under" hidden></canvas>'), decorOver = el('<canvas class="decor-over" hidden></canvas>');
+dom.frame.prepend(decorUnder); dom.frame.append(decorOver);
+const decorOpts = () => (state.frame.decorText ? { text: state.frame.decorText } : {});
+// vẽ phần khung phủ lên ảnh: nền khung ở ngoài vùng cắt (ảnh hình tròn, tim…) + hoa lá đè mép
+function paintDecorOver(ctx, g, k, Wpx, Hpx) {
+  const id = state.frame.decor, o = decorOpts();
+  if (g.clip) {
+    const t = makeCanvas(Wpx, Hpx), x = t.getContext('2d');
+    x.setTransform(k, 0, 0, k, 0, 0); drawDecorUnder(x, id, g, o);
+    x.save(); x.globalCompositeOperation = 'destination-out'; applyClip(x, g); x.fillRect(-10, -10, g.W + 20, g.H + 20); x.restore();
+    ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.drawImage(t, 0, 0); ctx.restore();
+    freeCanvas(t);
+  }
+  ctx.save(); ctx.setTransform(k, 0, 0, k, 0, 0); drawDecorOver(ctx, id, g, o); ctx.restore();
+}
+function drawDecorPreview(s, f) {
+  const on = !!f.decor;
+  decorUnder.hidden = decorOver.hidden = !on;
+  dom.frame.classList.toggle('decor', on);
+  if (!on) return;
+  const g = f.decor, dpr = Math.min(2, window.devicePixelRatio || 1);
+  const cw = f.W * s, ch = f.H * s, pw = Math.max(1, Math.round(cw * dpr)), ph = Math.max(1, Math.round(ch * dpr));
+  const k = pw / g.W;
+  for (const c of [decorUnder, decorOver]) { c.style.cssText = `position:absolute;left:0;top:0;width:${cw}px;height:${ch}px`; c.width = pw; c.height = ph; }
+  const u = decorUnder.getContext('2d'); u.setTransform(k, 0, 0, k, 0, 0); drawDecorUnder(u, state.frame.decor, g, decorOpts());
+  paintDecorOver(decorOver.getContext('2d'), g, k, pw, ph);
+}
 function infoTextColor(bg) {
   const n = parseInt(bg.slice(1), 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255;
   return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? ['#141414', '#6b6b6b'] : ['#f4f4f4', '#a8a8a8'];
@@ -335,9 +370,10 @@ function layout() {
   const fs = dom.frame.style, ss = dom.stage.style;
   fs.width = f.W * s + 'px'; fs.height = f.H * s + 'px';
   fs.left = pad + (vw - f.W * s) / 2 + 'px'; fs.top = pad + (vh - f.H * s) / 2 + 'px';
-  fs.background = (f.W > w || f.H > h) ? state.frame.color : 'transparent';
-  ss.left = f.x * s + 'px'; ss.top = f.y * s + 'px'; ss.width = w * s + 'px'; ss.height = h * s + 'px';
+  fs.background = f.decor ? 'transparent' : (f.W > w || f.H > h) ? state.frame.color : 'transparent';
+  ss.left = f.x * s + 'px'; ss.top = f.y * s + 'px'; ss.width = (f.pw || w) * s + 'px'; ss.height = (f.ph || h) * s + 'px';
   drawInfoPreview(s);
+  drawDecorPreview(s, f);
   view.fx = pad + (vw - f.W * s) / 2; view.fy = pad + (vh - f.H * s) / 2;
   view.W = f.W * s; view.H = f.H * s;
   applyView();
@@ -1197,12 +1233,31 @@ const panels = {
   frame(p) {
     const fr = state.frame;
     const seg = el('<div class="seg"></div>');
-    for (const [k, name] of [['border', 'Viền'], ['info', 'Thông tin máy'], ['float', 'Chữ trên ảnh']]) {
+    for (const [k, name] of [['decor', 'Trang trí'], ['border', 'Viền'], ['info', 'Thông tin máy'], ['float', 'Chữ trên ảnh']]) {
       const b = el(`<button class="${fr.mode === k ? 'on' : ''}">${name}</button>`);
-      b.addEventListener('click', () => { fr.mode = k; if (k === 'info' && fr.color === '#111111' && false) fr.color = '#ffffff'; layout(); commit(); renderPanel(); });
+      b.addEventListener('click', () => { fr.mode = k; if (k === 'decor' && !fr.decor) fr.decor = DECORS[0].id; layout(); commit(); renderPanel(); });
       seg.append(b);
     }
+    seg.classList.add('seg4');
     p.append(seg, gap());
+    if (fr.mode === 'decor') {
+      const grp = ui.decorGroup || (DECORS.find((d) => d.id === fr.decor) || DECORS[0]).group;
+      const gs = chips(DECOR_GROUPS.map((g) => [g.name, g.id]), (g) => g[1] === grp, (g) => { ui.decorGroup = g[1]; renderPanel(); });
+      const list = el('<div class="scroll"></div>');
+      for (const d of DECORS.filter((x) => x.group === grp)) {
+        const b = el(`<button class="look${fr.decor === d.id ? ' on' : ''}"></button>`);
+        b.append(decorThumb(d.id, 74), el(`<b>${esc(d.name)}</b>`));
+        b.addEventListener('click', () => { const x = list.scrollLeft; fr.decor = d.id; layout(); commit(); renderPanel(); const nl = $('#panel .scroll + div + .scroll, #panel .decor-list'); if (nl) nl.scrollLeft = x; });
+        list.classList.add('decor-list');
+        list.append(b);
+      }
+      const cap = el(`<div class="row"><input class="field" id="decorTxt" maxlength="40" placeholder="Chữ trên khung (để trống = chữ mặc định)" value="${esc(fr.decorText || '')}"></div>`);
+      const inp = $('input', cap);
+      inp.addEventListener('input', () => { fr.decorText = inp.value; layout(); });
+      inp.addEventListener('change', commit);
+      p.append(gs, el('<div style="height:8px"></div>'), list, el('<div style="height:8px"></div>'), cap);
+      return;
+    }
     if (fr.mode === 'info' || fr.mode === 'float') {
       const fields = [['camera', 'Máy', 'iPhone 14 Pro Max'], ['lens', 'Ống kính', '24mm f/1.78'], ['shot', 'Thông số', '24mm  f/1.8  1/125s  ISO 100'], ['date', 'Ngày giờ', '2026.12.18 09:41'], ['place', 'Địa điểm', 'Hà Nội']];
       if (!fr.info.extra) fr.info.extra = [];
@@ -1320,7 +1375,7 @@ function markDirty() {
 }
 function renderPanel() {
   if (!hasImage) return;
-  const keepFocus = document.activeElement && (document.activeElement.id === 'txt' || document.activeElement.id === 'infoIn' || document.activeElement.id === 'infoLabel');
+  const keepFocus = document.activeElement && (document.activeElement.id === 'txt' || document.activeElement.id === 'infoIn' || document.activeElement.id === 'infoLabel' || document.activeElement.id === 'decorTxt');
   if (keepFocus) return; // đang gõ chữ: không dựng lại để khỏi mất bàn phím
   dom.panel.textContent = '';
   panels[ui.tab](dom.panel);
@@ -1473,12 +1528,21 @@ async function exportImage(fmt, maxSide) {
     if (state.light && state.light.id) { const fc = makeCanvas(w, h); lightTo(fc); }
     engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, fxAmt: state.light && state.light.id ? state.light.amt : 0 });
     const ctx = out.getContext('2d');
-    ctx.fillStyle = state.frame.color; ctx.fillRect(0, 0, out.width, out.height);
     const sx = out.width / f.W, sy = out.height / f.H;
     const ox = Math.round(f.x * sx), oy = Math.round(f.y * sy);
-    if (f.bar) drawInfoBar(ctx, 0, Math.round(f.bar.y * sy), out.width, out.height - Math.round(f.bar.y * sy));
-    ctx.drawImage(engine.canvas, ox, oy);
-    if (!overlay.isEmpty()) { if (overlay.whenReady) await overlay.whenReady(); ctx.save(); ctx.translate(ox, oy); overlay.renderTo(ctx, w, h); ctx.restore(); }
+    const dw = (f.pw || w0) * sx, dh = (f.ph || h0) * sy;
+    if (f.decor) {
+      const g = f.decor, kd = out.width / g.W;
+      ctx.save(); ctx.setTransform(kd, 0, 0, kd, 0, 0); drawDecorUnder(ctx, state.frame.decor, g, decorOpts()); ctx.restore();
+      ctx.save(); ctx.setTransform(kd, 0, 0, kd, 0, 0); applyClip(ctx, g); ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.imageSmoothingQuality = 'high'; ctx.drawImage(engine.canvas, ox, oy, dw, dh); ctx.restore();
+      paintDecorOver(ctx, g, kd, out.width, out.height);
+    } else {
+      ctx.fillStyle = state.frame.color; ctx.fillRect(0, 0, out.width, out.height);
+      if (f.bar) drawInfoBar(ctx, 0, Math.round(f.bar.y * sy), out.width, out.height - Math.round(f.bar.y * sy));
+      ctx.drawImage(engine.canvas, ox, oy);
+    }
+    if (!overlay.isEmpty()) { if (overlay.whenReady) await overlay.whenReady(); ctx.save(); ctx.translate(ox, oy); ctx.scale(dw / w, dh / h); overlay.renderTo(ctx, w, h); ctx.restore(); }
   } finally {
     useSource(); renderNow();
     freeCanvas(tmp);

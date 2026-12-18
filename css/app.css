@@ -221,3 +221,11 @@ input[type=range]::-moz-range-thumb { width: 24px; height: 24px; border-radius: 
 #collage .cl-tabs { margin-top: 10px; }
 #collage .sl { padding: 4px 14px; }
 #busy, #toast { z-index: 70; }
+
+/* Khung trang trí */
+#frame.decor { overflow: hidden; }
+.decor-under { z-index: 0; pointer-events: none; }
+.decor-over { z-index: 2; pointer-events: none; }
+.ov-canvas, .rt-overlay { z-index: 3; }
+.cmp { z-index: 4; }
+.seg.seg4 button { font-size: 12px; padding: 0 2px; white-space: nowrap; }
