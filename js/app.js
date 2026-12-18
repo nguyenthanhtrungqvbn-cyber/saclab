@@ -33,6 +33,7 @@ const I = {
   beauty: svg('<path d="M12 3l1.600 4.400L18 9l-4.400 1.600L12 15l-1.600-4.400L6 9l4.400-1.600z"/><path d="M19 15l.700 1.800L21.500 17.500l-1.800.700L19 20l-.700-1.800L16.500 17.500l1.800-.700z"/>'),
   frame: svg('<rect x="3" y="3" width="18" height="18" rx="2"/><rect x="7" y="7" width="10" height="10" rx="1"/>'),
   collage: svg('<rect x="3" y="3" width="8" height="11" rx="1.500"/><rect x="13" y="3" width="8" height="7" rx="1.500"/><rect x="3" y="16" width="8" height="5" rx="1.500"/><rect x="13" y="12" width="8" height="9" rx="1.500"/>'),
+  clarity: svg('<path d="M12 3l2.500 5.500L20 9.500l-4 4 1 6-5-3-5 3 1-6-4-4 5.500-1z"/>'),
   blur: svg('<circle cx="12" cy="8" r="3.2"/><path d="M6 20c.6-3.600 3-5.500 6-5.500s5.400 1.900 6 5.500"/><path d="M3 4h2M3 8h2M3 12h2M19 4h2M19 8h2M19 12h2" opacity=".55"/>'),
   none: svg('<circle cx="12" cy="12" r="9"/><path d="M5.600 5.600l12.800 12.800"/>'),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
@@ -70,7 +71,7 @@ const ADJ = [
   ['exposure', 'Phơi sáng', -100, 100], ['contrast', 'Tương phản', -100, 100], ['highlights', 'Vùng sáng', -100, 100],
   ['shadows', 'Vùng tối', -100, 100], ['whites', 'Trắng', -100, 100], ['blacks', 'Đen', -100, 100],
   ['temp', 'Nhiệt độ', -100, 100], ['tint', 'Tint', -100, 100], ['sat', 'Bão hoà', -100, 100], ['vib', 'Rực màu', -100, 100],
-  ['fade', 'Phai màu', 0, 100], ['sharpen', 'Độ nét', 0, 100], ['grain', 'Hạt phim', 0, 100], ['vignette', 'Tối góc', -100, 100],
+  ['fade', 'Phai màu', 0, 100], ['clarity', 'Độ trong', -100, 100], ['sharpen', 'Độ nét', 0, 100], ['grain', 'Hạt phim', 0, 100], ['vignette', 'Tối góc', -100, 100],
 ];
 const HSL_BANDS = [['Đỏ', '#e5484d'], ['Cam', '#f08c2e'], ['Vàng', '#f2cf3a'], ['Lục', '#4caf50'], ['Ngọc', '#35c2c1'], ['Lam', '#3b82f6'], ['Tím', '#8b5cf6'], ['Hồng', '#e056c1']];
 const COLORS = ['#ffffff', '#111111', '#f5b83d', '#ff6b4a', '#e5484d', '#ff8fb1', '#8b5cf6', '#3b82f6', '#35c2c1', '#4caf50', '#f2cf3a', '#8a6a4a'];
@@ -99,6 +100,7 @@ const newState = () => ({
   face: null,
   bg: null, // { mode:'blur'|'fill', amt, fill }
   makeup: null,
+  masks: [], // chỉnh cục bộ (định dạng của engine)
   body: null, // { y0, y1, k } kéo dài chân (tỉ lệ theo ảnh trước khi kéo)
 });
 let state = newState();
@@ -107,12 +109,13 @@ const ui = {
   aspect: null, stickerCat: 'Cảm xúc',
   textStyle: { color: '#ffffff', font: 'sans', weight: 700, stroke: null, bg: null, align: 'center' },
   brush: { type: 'pen', color: '#ffffff', size: 0.012, opacity: 1, eraser: false },
-  save: { fmt: 'jpg95', size: 0 },
+  save: { fmt: 'jpg95', size: 0, p3: false },
   beautyMode: 'face',
   beautyBrush: { heal: { size: 0.02 }, smooth: { size: 0.05, strength: 0.6 } },
   blurMode: 'bokeh',
   faceKey: 'slim',
   mkPart: 'lip',
+  splitKey: 'splitHiHue', detailKey: 'nrLuma', maskSel: 0, maskKey: 'exposure',
   bodyMode: 'legs',
   warpBrush: { size: 0.08 },
   lastSub: {},
@@ -268,7 +271,8 @@ function batchApply() {
 let rafId = 0;
 function renderNow() {
   if (!hasImage) return;
-  engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, original: comparing, split: ui.split, fxAmt: state.light && state.light.id ? state.light.amt : 0 });
+  engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, original: comparing, split: ui.split, fxAmt: state.light && state.light.id ? state.light.amt : 0, masks: liveMasks() });
+  drawMaskGuides();
   clipOverlays();
 }
 function render() { if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; renderNow(); }); }
@@ -514,6 +518,7 @@ function useSource() {
   engine.setSource(src, src.width, src.height);
   engine.setSize(src.width, src.height);
   syncLight();
+  syncMaskTex();
 }
 /* ---------- Hiệu ứng ánh sáng ---------- */
 let fxCanvas = null;
@@ -581,7 +586,7 @@ function animZoomAt(z, cx, cy) {
   vp.addEventListener('pointerdown', (e) => {
     if (!active() || !dom.frame.contains(e.target) && e.target !== vp) return;
     if (e.isPrimary) { ptrs.clear(); g = null; } // ngón đầu tiên: xoá các ngón cũ bị kẹt
-    if (e.target.closest && e.target.closest('.cmp-knob, .cmp-line')) return;
+    if (e.target.closest && e.target.closest('.cmp-knob, .cmp-line, .mhandle, .legline')) return;
     const p = local(e);
     ptrs.set(e.pointerId, { ...p, t: performance.now(), sx: p.x, sy: p.y });
     const mode = overlayMode();
@@ -1017,6 +1022,8 @@ function restore(snap) {
   overlay.setState(d.o);
   overlay.setImageSize(work.width, work.height);
   if (!state.light) state.light = { id: null, amt: 0.7, x: 0.75, y: 0.25 };
+  if (!state.masks) state.masks = [];
+  syncMaskTex();
   syncLook(); syncCurves(); syncLight(); layout(); render();
   if (ui.tab === 'crop') openCrop();
   renderPanel(); syncTop();
@@ -1348,19 +1355,24 @@ const panels = {
   },
 
   adjust(p) {
-    const seg = el('<div class="seg"></div>');
-    for (const [k, name] of [['basic', 'Cơ bản'], ['curve', 'Đường cong'], ['hsl', 'Màu HSL']]) {
-      const b = el(`<button class="${ui.adjMode === k ? 'on' : ''}">${name}</button>`);
-      b.addEventListener('click', () => { ui.adjMode = k; renderPanel(); });
-      seg.append(b);
+    p.append(chips([['Cơ bản', 'basic'], ['Cục bộ', 'local'], ['Đường cong', 'curve'], ['Màu HSL', 'hsl'], ['Tách màu', 'split'], ['Chi tiết & ống kính', 'detail']], (q) => q[1] === ui.adjMode, (q) => { ui.adjMode = q[1]; syncMaskGuides(); renderPanel(); }));
+    p.append(gap());
+    if (ui.adjMode === 'split') {
+      paramPicker(p, [['splitHiHue', 'Sắc vùng sáng', 0, 360, 1], ['splitHiSat', 'Đậm vùng sáng', 0, 100, 100], ['splitShHue', 'Sắc vùng tối', 0, 360, 1], ['splitShSat', 'Đậm vùng tối', 0, 100, 100], ['splitBalance', 'Cân bằng', -100, 100, 100]], 'splitKey');
+      p.append(el('<div class="note">Nhuộm màu riêng cho vùng sáng và vùng tối, ví dụ sáng vàng cam, tối xanh ngọc kiểu điện ảnh.</div>'));
+      return;
     }
-    p.append(seg, gap());
+    if (ui.adjMode === 'detail') {
+      paramPicker(p, [['nrLuma', 'Khử nhiễu sáng', 0, 100, 100], ['nrColor', 'Khử nhiễu màu', 0, 100, 100], ['lensDistort', 'Méo ống kính', -100, 100, 100], ['lensVignette', 'Sửa tối góc', -100, 100, 100], ['lensCA', 'Lệch màu viền', -100, 100, 100], ['defringe', 'Khử viền tím', 0, 100, 100]], 'detailKey');
+      return;
+    }
+    if (ui.adjMode === 'local') { localPanel(p); return; }
     if (ui.adjMode === 'basic') {
       const auto = el('<div class="row"><button class="chip solid">✨ Tự động</button><span class="note" style="flex:1;padding:0">Tự đặt sáng, tương phản, màu; chỉnh tay tiếp được.</span></div>');
       $('button', auto).addEventListener('click', autoAdjust);
       p.append(auto, gap());
       const a = ADJ.find((x) => x[0] === ui.adjKey);
-      p.append(slider({ label: a[1], min: a[2], max: a[3], value: Math.round(state.params[a[0]] * 100), onInput: (v) => { state.params[a[0]] = v / 100; render(); markDirty(); } }));
+      p.append(slider({ label: a[1], min: a[2], max: a[3], value: Math.round((state.params[a[0]] || 0) * 100), onInput: (v) => { state.params[a[0]] = v / 100; render(); markDirty(); } }));
       const list = el('<div class="scroll" id="adjList"></div>');
       for (const [k, name] of ADJ) {
         const b = el(`<button class="tool${k === ui.adjKey ? ' on' : ''}${state.params[k] ? ' dirty' : ''}" data-k="${k}">${I[k]}<span>${name}</span></button>`);
@@ -1829,6 +1841,105 @@ function renderPanel() {
 }
 function renderPanelKeepCrop() { renderPanel(); }
 
+/* ---------- Một thanh trượt + hàng chọn thông số (dùng cho Tách màu, Chi tiết) ---------- */
+function paramPicker(p, defs, uiKey) {
+  const d = defs.find((x) => x[0] === ui[uiKey]) || defs[0];
+  const sc = d[4];
+  p.append(slider({ label: d[1], min: d[2], max: d[3], value: Math.round((state.params[d[0]] || 0) * sc), onInput: (v) => { state.params[d[0]] = v / sc; render(); }, onChange: () => { commit(); renderPanel(); } }));
+  p.append(chips(defs.map((x) => [x[1] + (state.params[x[0]] ? ' •' : ''), x[0]]), (x) => x[1] === d[0], (x) => { ui[uiKey] = x[1]; renderPanel(); }));
+}
+
+/* ---------- Chỉnh cục bộ: vùng tròn, dải chuyển, chọn người / nền ---------- */
+const MASK_ADJ = [['exposure', 'Sáng'], ['contrast', 'Tương phản'], ['highlights', 'Vùng sáng'], ['shadows', 'Vùng tối'], ['temp', 'Nhiệt độ'], ['tint', 'Tint'], ['sat', 'Bão hoà'], ['clarity', 'Độ trong']];
+const MASK_NAMES = { radial: 'Tròn', linear: 'Dải', texture: 'Người' };
+function liveMasks() { return (state.masks || []).filter((m) => m.type !== 'texture' || bgReady()); }
+function personMaskWork() { const m = curMask(); return bodyOn() ? stretchBand(m, state.body.y0, state.body.y1, state.body.k) : m; }
+function syncMaskTex() {
+  if (!engine || !engine.setMaskTexture) return;
+  const ms = state.masks || [];
+  let pm = null;
+  for (let i = 0; i < 4; i++) {
+    const m = ms[i];
+    if (m && m.type === 'texture' && bgReady()) { pm = pm || personMaskWork(); engine.setMaskTexture(i, pm); m.slot = i; }
+    else engine.setMaskTexture(i, null);
+  }
+}
+async function addMask(kind) {
+  if (!state.masks) state.masks = [];
+  if (state.masks.length >= 4) { toast('Tối đa 4 vùng chỉnh.'); return; }
+  const W = work.width, H = work.height;
+  let m;
+  if (kind === 'radial') m = { type: 'radial', cx: 0.5, cy: 0.45, rx: 0.25, ry: 0.25 * W / H, angle: 0, feather: 0.6, invert: false, adjust: { exposure: 0.3 } };
+  else if (kind === 'linear') m = { type: 'linear', x1: 0.5, y1: 0, x2: 0.5, y2: 0.45, adjust: { exposure: -0.3 } };
+  else {
+    if (!(await ensureMask())) return;
+    m = { type: 'texture', invert: kind === 'bgsel', adjust: kind === 'bgsel' ? { exposure: -0.2, sat: -0.2 } : { exposure: 0.2 } };
+  }
+  state.masks.push(m);
+  ui.maskSel = state.masks.length - 1; ui.maskKey = 'exposure';
+  syncMaskTex(); syncMaskGuides(); render(); commit(); renderPanel();
+}
+function localPanel(p) {
+  const ms = state.masks || [];
+  const add = el('<div class="scroll"></div>');
+  for (const [k, name] of [['radial', '＋ Vùng tròn'], ['linear', '＋ Dải chuyển'], ['person', '＋ Chọn người'], ['bgsel', '＋ Chọn nền']]) {
+    const b = el(`<button class="chip solid">${name}</button>`); b.addEventListener('click', () => addMask(k)); add.append(b);
+  }
+  p.append(add, gap());
+  if (!ms.length) { p.append(el('<div class="note">Chỉnh riêng một vùng: làm sáng mặt (vùng tròn), làm tối trời (dải chuyển), tách người khỏi nền bằng AI rồi chỉnh riêng.</div>')); return; }
+  if (ui.maskSel >= ms.length) ui.maskSel = ms.length - 1;
+  const m = ms[ui.maskSel];
+  const list = chips(ms.map((x, i) => [`${i + 1}. ${x.type === 'texture' && x.invert ? 'Nền' : MASK_NAMES[x.type]}`, i]), (q) => q[1] === ui.maskSel, (q) => { ui.maskSel = q[1]; syncMaskGuides(); renderPanel(); });
+  const inv = el(`<button class="chip${m.invert ? ' on' : ''}">Đảo vùng</button>`); inv.addEventListener('click', () => { m.invert = !m.invert; render(); commit(); renderPanel(); });
+  const del = el('<button class="chip danger">Xoá</button>'); del.addEventListener('click', () => { ms.splice(ui.maskSel, 1); ui.maskSel = Math.max(0, ui.maskSel - 1); syncMaskTex(); syncMaskGuides(); render(); commit(); renderPanel(); });
+  list.append(inv, del);
+  p.append(list);
+  const a = MASK_ADJ.find((x) => x[0] === ui.maskKey) || MASK_ADJ[0];
+  p.append(slider({ label: a[1], min: -100, max: 100, value: Math.round(((m.adjust || {})[a[0]] || 0) * 100), onInput: (v) => { m.adjust = { ...(m.adjust || {}), [a[0]]: v / 100 }; render(); }, onChange: () => { commit(); renderPanel(); } }));
+  p.append(chips(MASK_ADJ.map((x) => [x[1] + ((m.adjust || {})[x[0]] ? ' •' : ''), x[0]]), (x) => x[1] === a[0], (x) => { ui.maskKey = x[1]; renderPanel(); }));
+  if (m.type === 'radial') p.append(slider({ label: 'Độ mềm viền', min: 0, max: 100, value: Math.round((m.feather ?? 0.5) * 100), onInput: (v) => { m.feather = v / 100; render(); }, onChange: commit }));
+  p.append(el(`<div class="note">${m.type === 'texture' ? 'Vùng do AI tách người tự chọn.' : 'Kéo các chấm trên ảnh để dời và đổi cỡ vùng.'}</div>`));
+}
+// khung vẽ vùng + chấm kéo trên ảnh
+const guideSvg = (() => { const e = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); e.setAttribute('class', 'mguide'); e.setAttribute('viewBox', '0 0 1 1'); e.setAttribute('preserveAspectRatio', 'none'); e.style.display = 'none'; dom.stage.append(e); return e; })();
+const handles = [0, 1, 2].map(() => { const h = el('<div class="mhandle" hidden></div>'); dom.stage.append(h); return h; });
+function syncMaskGuides() { drawMaskGuides(); }
+function drawMaskGuides() {
+  const m = hasImage && ui.tab === 'adjust' && ui.adjMode === 'local' ? (state.masks || [])[ui.maskSel] : null;
+  const show = !!m && m.type !== 'texture';
+  guideSvg.style.display = show ? '' : 'none';
+  handles.forEach((h) => { h.hidden = true; });
+  if (!show) return;
+  const pos = (h, x, y) => { h.hidden = false; h.style.left = x * 100 + '%'; h.style.top = y * 100 + '%'; };
+  if (m.type === 'radial') {
+    guideSvg.innerHTML = `<ellipse cx="${m.cx}" cy="${m.cy}" rx="${m.rx}" ry="${m.ry}" transform="rotate(${(m.angle || 0) * 180 / Math.PI} ${m.cx} ${m.cy})"/>`;
+    pos(handles[0], m.cx, m.cy); pos(handles[1], m.cx + m.rx, m.cy); pos(handles[2], m.cx, m.cy + m.ry);
+  } else {
+    guideSvg.innerHTML = `<line x1="${m.x1}" y1="${m.y1}" x2="${m.x2}" y2="${m.y2}"/>`;
+    pos(handles[0], m.x1, m.y1); pos(handles[1], m.x2, m.y2);
+  }
+}
+(function maskDrag() {
+  let drag = null;
+  handles.forEach((h, i) => h.addEventListener('pointerdown', (e) => { e.preventDefault(); e.stopPropagation(); drag = { i, id: e.pointerId }; }));
+  window.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const m = (state.masks || [])[ui.maskSel];
+    if (!m) return;
+    e.preventDefault();
+    const r = dom.stage.getBoundingClientRect();
+    const x = Math.min(1.2, Math.max(-0.2, (e.clientX - r.left) / r.width)), y = Math.min(1.2, Math.max(-0.2, (e.clientY - r.top) / r.height));
+    if (m.type === 'radial') {
+      if (drag.i === 0) { m.cx = x; m.cy = y; }
+      else if (drag.i === 1) m.rx = Math.max(0.02, Math.abs(x - m.cx));
+      else m.ry = Math.max(0.02, Math.abs(y - m.cy));
+    } else if (drag.i === 0) { m.x1 = x; m.y1 = y; } else { m.x2 = x; m.y2 = y; }
+    render();
+  }, { capture: true });
+  const up = (e) => { if (drag && e.pointerId === drag.id) { drag = null; commit(); } };
+  window.addEventListener('pointerup', up, { capture: true }); window.addEventListener('pointercancel', up, { capture: true });
+})();
+
 let legRaf = 0;
 const legEls = [0, 1].map((i) => { const e = el(`<div class="legline" hidden><span>${i ? 'Cuối chân' : 'Hông'}</span></div>`); dom.stage.append(e); return e; });
 function syncLegLines() {
@@ -1874,7 +1985,7 @@ function setTab(tab) {
   const grp = groupOf(tab);
   if (grp) ui.lastSub[grp[0]] = tab;
   for (const b of dom.tabs.children) b.classList.toggle('on', !!grp && b.dataset.tab === grp[0]);
-  syncBrushTool(); syncLegLines();
+  syncBrushTool(); syncLegLines(); drawMaskGuides();
   overlay.setMode(tab === 'draw' ? 'draw' : (tab === 'text' || tab === 'sticker') ? 'select' : 'idle');
   if (tab === 'draw') overlay.setBrush({ ...ui.brush });
   if (tab === 'crop') openCrop();
@@ -2002,6 +2113,7 @@ async function loadCustom() {
 }
 
 /* ---------- Xuất ảnh ---------- */
+let p3On = false;
 async function exportImage(fmt, maxSide) {
   const w0 = work.width, h0 = work.height, f = frameGeom(w0, h0);
   let k = 1;
@@ -2016,8 +2128,10 @@ async function exportImage(fmt, maxSide) {
   try {
     engine.setSource(src, w, h); engine.setSize(w, h);
     if (state.light && state.light.id) { const fc = makeCanvas(w, h); lightTo(fc); }
-    engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, fxAmt: state.light && state.light.id ? state.light.amt : 0 });
-    const ctx = out.getContext('2d');
+    const p3 = !cut && ui.save.p3 && fmt !== 'png' && engine.supportsP3 && engine.setColorSpace('display-p3');
+    p3On = !!p3;
+    engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, fxAmt: state.light && state.light.id ? state.light.amt : 0, masks: liveMasks(), dither: true });
+    const ctx = p3 ? out.getContext('2d', { colorSpace: 'display-p3' }) : out.getContext('2d');
     if (cut) {
       ctx.drawImage(engine.canvas, 0, 0, w, h);
       ctx.globalCompositeOperation = 'destination-in'; ctx.imageSmoothingQuality = 'high';
@@ -2042,6 +2156,7 @@ async function exportImage(fmt, maxSide) {
     if (!overlay.isEmpty()) { if (overlay.whenReady) await overlay.whenReady(); ctx.save(); ctx.translate(ox, oy); ctx.scale(dw / w, dh / h); overlay.renderTo(ctx, w, h); ctx.restore(); }
     }
   } finally {
+    if (p3On) { engine.setColorSpace('srgb'); p3On = false; }
     useSource(); renderNow();
     freeCanvas(tmp);
   }
@@ -2070,6 +2185,11 @@ function saveSheet() {
     const b = el(`<button class="chip${ui.save.size === k ? ' on' : ''}">${name}</button>`); b.addEventListener('click', () => { ui.save.size = k; saveSheet(); }); s.append(b);
   }
   c.append(s);
+  if (engine.supportsP3) {
+    const t = el(`<div class="opts"><button class="chip${ui.save.p3 ? ' on' : ''}">${ui.save.p3 ? '✓ ' : ''}Màu dải rộng (Display P3)</button></div>`);
+    $('button', t).addEventListener('click', () => { ui.save.p3 = !ui.save.p3; saveSheet(); });
+    c.append(el('<div class="lbl">Màu</div>'), t);
+  }
   const go = el('<button class="big">Xuất ảnh</button>'), no = el('<button class="big alt">Huỷ</button>');
   go.addEventListener('click', doExport); no.addEventListener('click', closeSheet);
   c.append(go, no);
