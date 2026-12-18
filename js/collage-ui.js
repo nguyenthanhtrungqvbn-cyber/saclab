@@ -27,7 +27,7 @@ export function openCollage({ loadFiles, onDone, toast, busy, initial }) {
 
   const ed = new CollageEditor(stage, {
     onChange: () => {},
-    onPickCell: (i) => { pendingCell = i; pickPhotos(true); },
+    onPickCell: (i) => { pendingCell = i; pickPhotos(false); },
     onSelect: () => {},
   });
   ed.setAspect(1);
@@ -44,20 +44,26 @@ export function openCollage({ loadFiles, onDone, toast, busy, initial }) {
     busy('Đang mở ảnh…');
     try {
       const add = await loadFiles(files);
-      const first = photos.length === 0;
+      const before = photos.length;
       photos = photos.concat(add).slice(0, 20);
+      if (photos.length > before + add.length) toast('Tối đa 20 ảnh.');
       ed.setPhotos(photos);
-      if (first) autoLayout();
+      autoLayout();
       render();
     } catch (e) { console.error(e); toast('Không mở được một số ảnh.'); }
     finally { busy(null); pendingCell = -1; }
   });
 
+  // Tự chọn bố cục lưới vừa số ảnh. Không bao giờ tự nhảy sang bố cục chủ đề (Tết, Noel);
+  // nếu người dùng đã chọn bố cục đủ ô thì giữ nguyên.
   function autoLayout() {
-    const n = Math.min(9, Math.max(1, photos.length));
+    const n = Math.min(9, photos.length);
     const cur = ed.getLayout();
-    if (cur && cur.n === n && cur.group !== 'hot') return;
-    const l = LAYOUTS.find((x) => x.group === 'grid' && x.n === n) || LAYOUTS.find((x) => x.n === n) || LAYOUTS[0];
+    if (cur && cur.n >= photos.length && (cur.group !== 'grid' || cur.n === n || n < 2)) return;
+    if (n < 2) return;
+    let l = null;
+    for (let k = n; k <= 9 && !l; k++) l = LAYOUTS.find((x) => x.group === 'grid' && x.n === k);
+    if (!l) return;
     group = l.group; ed.setLayout(l.id);
   }
 
