@@ -28,6 +28,132 @@ export function applyOp(canvas, op) {
   else if (op.type === 'smooth') smoothOp(ctx, W, H, op);
   else if (op.type === 'mosaic') mosaicOp(ctx, W, H, op);
   else if (op.type === 'blur') blurOp(ctx, W, H, op);
+  else if (op.type === 'remove') removeOp(ctx, W, H, op);
+}
+
+/* =====================================================================
+ * Xoá vật thể: chép một vùng lân cận khớp nhất vào chỗ tô, rồi nắn màu theo
+ * viền (nội suy màng "push-pull" của chênh lệch trên viền) để liền mạch.
+ *   { type:'remove', r, pts }
+ * ===================================================================== */
+function removeOp(ctx, W, H, op) {
+  const r = Math.max(2, +op.r || 0);
+  const M = strokeMask(op.pts || [], r, W, H, 0.92);
+  if (!M) return;
+  // vùng lỗ (nhị phân, nới 2px) trong hộp M
+  const hole = new Uint8Array(M.w * M.h);
+  for (let i = 0; i < hole.length; i++) hole[i] = M.mask[i] > 0.02 ? 1 : 0;
+  dilate(hole, M.w, M.h, 2);
+  const bw = M.w, bh = M.h, S = Math.max(bw, bh);
+  const band = Math.max(3, Math.round(S * 0.06));
+  // đọc vùng lớn để tìm nguồn
+  const mg = Math.ceil(S * 1.9 + band + 4);
+  const rx0 = clamp(M.x0 - mg, 0, W), ry0 = clamp(M.y0 - mg, 0, H);
+  const rx1 = clamp(M.x0 + bw + mg, 0, W), ry1 = clamp(M.y0 + bh + mg, 0, H);
+  const rw = rx1 - rx0, rh = ry1 - ry0;
+  const d = ctx.getImageData(rx0, ry0, rw, rh).data;
+  const ox0 = M.x0 - rx0, oy0 = M.y0 - ry0; // hộp lỗ trong vùng đọc
+  // dải viền ngay ngoài lỗ
+  const ring = [];
+  const dist = new Float32Array(bw * bh).fill(1e9);
+  { // khoảng cách gần đúng tới lỗ (2 lượt chamfer)
+    for (let i = 0; i < hole.length; i++) if (hole[i]) dist[i] = 0;
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) { const i = y * bw + x; let v = dist[i]; if (x) v = Math.min(v, dist[i - 1] + 1); if (y) v = Math.min(v, dist[i - bw] + 1); if (x && y) v = Math.min(v, dist[i - bw - 1] + 1.41); if (y && x < bw - 1) v = Math.min(v, dist[i - bw + 1] + 1.41); dist[i] = v; }
+    for (let y = bh - 1; y >= 0; y--) for (let x = bw - 1; x >= 0; x--) { const i = y * bw + x; let v = dist[i]; if (x < bw - 1) v = Math.min(v, dist[i + 1] + 1); if (y < bh - 1) v = Math.min(v, dist[i + bw] + 1); if (x < bw - 1 && y < bh - 1) v = Math.min(v, dist[i + bw + 1] + 1.41); if (y < bh - 1 && x) v = Math.min(v, dist[i + bw - 1] + 1.41); dist[i] = v; }
+    for (let i = 0; i < hole.length; i++) if (!hole[i] && dist[i] <= band) ring.push(i);
+  }
+  if (!ring.length) return;
+  const ringS = subsample(ring, 1500);
+  // tìm độ dời nguồn tốt nhất
+  let best = null, bestCost = Infinity;
+  const tryOff = (ox, oy) => {
+    const sx0 = ox0 + ox, sy0 = oy0 + oy;
+    if (sx0 < 0 || sy0 < 0 || sx0 + bw > rw || sy0 + bh > rh) return;
+    // nguồn không được chồng lên lỗ
+    if (Math.abs(ox) < bw && Math.abs(oy) < bh) {
+      for (let i = 0; i < hole.length; i += 3) if (hole[i]) { const x = (i % bw) + ox, y = ((i / bw) | 0) + oy; if (x >= 0 && y >= 0 && x < bw && y < bh && hole[y * bw + x]) return; }
+    }
+    let c = 0;
+    for (const i of ringS) {
+      const x = i % bw, y = (i / bw) | 0;
+      const a = ((oy0 + y) * rw + ox0 + x) * 4, b = ((sy0 + y) * rw + sx0 + x) * 4;
+      const e0 = d[a] - d[b], e1 = d[a + 1] - d[b + 1], e2 = d[a + 2] - d[b + 2];
+      c += e0 * e0 + e1 * e1 + e2 * e2;
+    }
+    c = c / ringS.length * (1 + 0.15 * Math.hypot(ox, oy) / S);
+    if (c < bestCost) { bestCost = c; best = [ox, oy]; }
+  };
+  for (const k of [0.55, 0.8, 1.05, 1.35, 1.7]) for (let a = 0; a < 24; a++) {
+    const ang = (a + (k * 7 % 1)) * Math.PI / 12;
+    tryOff(Math.round(Math.cos(ang) * S * k), Math.round(Math.sin(ang) * S * k));
+  }
+  if (best) { // tinh chỉnh quanh điểm tốt nhất
+    const st = Math.max(1, Math.round(S * 0.08)), [bx, by] = best;
+    for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) if (i || j) tryOff(bx + i * st, by + j * st);
+  }
+  // nguồn: vùng được chọn, hoặc (không có) dùng màu viền nội suy thuần
+  const src = new Float32Array(bw * bh * 3);
+  const diff = new Float32Array(bw * bh * 3), wt = new Float32Array(bw * bh);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    const i = y * bw + x, a = ((oy0 + y) * rw + ox0 + x) * 4;
+    if (best) { const b = ((oy0 + y + best[1]) * rw + ox0 + x + best[0]) * 4; src[i * 3] = d[b]; src[i * 3 + 1] = d[b + 1]; src[i * 3 + 2] = d[b + 2]; }
+    if (!hole[i] && dist[i] <= band) {
+      wt[i] = 1;
+      for (let c = 0; c < 3; c++) diff[i * 3 + c] = d[a + c] - src[i * 3 + c];
+    }
+  }
+  pushPull(diff, wt, bw, bh);
+  const out = ctx.getImageData(M.x0, M.y0, bw, bh), o = out.data;
+  // nhiễu hạt nhẹ để vùng nội suy không bị bệt (khi không có nguồn)
+  for (let i = 0; i < hole.length; i++) {
+    const m = hole[i] ? Math.max(M.mask[i], dist[i] === 0 ? 1 : 0) : 0;
+    const fm = hole[i] ? Math.min(1, 0.35 + M.mask[i] * 1.2) : 0;
+    if (fm <= 0) continue;
+    for (let c = 0; c < 3; c++) {
+      const v = src[i * 3 + c] + diff[i * 3 + c];
+      o[i * 4 + c] += fm * (v - o[i * 4 + c]);
+    }
+    void m;
+  }
+  ctx.putImageData(out, M.x0, M.y0);
+}
+
+function dilate(b, w, h, n) {
+  for (let k = 0; k < n; k++) {
+    const t = b.slice();
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (t[i]) continue;
+      if ((x && t[i - 1]) || (x < w - 1 && t[i + 1]) || (y && t[i - w]) || (y < h - 1 && t[i + w])) b[i] = 1;
+    }
+  }
+}
+
+// nội suy màng: lấp giá trị ở chỗ wt=0 từ các điểm wt>0 (kim tự tháp đẩy-kéo)
+function pushPull(v, wt, w, h) {
+  if (w <= 1 && h <= 1) return;
+  const w2 = Math.max(1, (w + 1) >> 1), h2 = Math.max(1, (h + 1) >> 1);
+  const v2 = new Float32Array(w2 * h2 * 3), t2 = new Float32Array(w2 * h2);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x, j = (y >> 1) * w2 + (x >> 1), a = wt[i];
+    if (!a) continue;
+    t2[j] += a; v2[j * 3] += v[i * 3] * a; v2[j * 3 + 1] += v[i * 3 + 1] * a; v2[j * 3 + 2] += v[i * 3 + 2] * a;
+  }
+  let missing = false;
+  for (let j = 0; j < t2.length; j++) { if (t2[j] > 0) { v2[j * 3] /= t2[j]; v2[j * 3 + 1] /= t2[j]; v2[j * 3 + 2] /= t2[j]; t2[j] = Math.min(1, t2[j]); } else missing = true; }
+  if (missing && (w2 > 1 || h2 > 1)) pushPull(v2, t2, w2, h2);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x;
+    if (wt[i] >= 1) continue;
+    // nội suy song tuyến từ tầng thô
+    const fx = Math.min(w2 - 1, Math.max(0, (x - 0.5) / 2)), fy = Math.min(h2 - 1, Math.max(0, (y - 0.5) / 2));
+    const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(w2 - 1, x0 + 1), y1 = Math.min(h2 - 1, y0 + 1), tx = fx - x0, ty = fy - y0;
+    const a = wt[i];
+    for (let c = 0; c < 3; c++) {
+      const q = (v2[(y0 * w2 + x0) * 3 + c] * (1 - tx) + v2[(y0 * w2 + x1) * 3 + c] * tx) * (1 - ty) + (v2[(y1 * w2 + x0) * 3 + c] * (1 - tx) + v2[(y1 * w2 + x1) * 3 + c] * tx) * ty;
+      v[i * 3 + c] = a * v[i * 3 + c] + (1 - a) * q;
+    }
+  }
 }
 
 /* =====================================================================
@@ -547,8 +673,8 @@ function boxFilter(src, dst, tmp, col, w, h, rad) {
  * ===================================================================== */
 
 const HL = 'rgba(245,184,61,.35)';
-const MODES = ['heal', 'smooth', 'mosaic', 'blur'];
-const STROKE = ['smooth', 'mosaic', 'blur'];
+const MODES = ['heal', 'smooth', 'mosaic', 'blur', 'remove', 'maskAdd', 'maskErase'];
+const STROKE = ['smooth', 'mosaic', 'blur', 'remove', 'maskAdd', 'maskErase'];
 const ACCENT = '#f5b83d';
 
 export class RetouchTool {
@@ -557,7 +683,7 @@ export class RetouchTool {
     this.onOp = onOp || (() => {});
     this.mode = 'off';
     this.imgW = 0; this.imgH = 0;
-    this.brush = { heal: { size: 0.02, strength: 1 }, smooth: { size: 0.05, strength: 0.6 }, mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 } };
+    this.brush = { heal: { size: 0.02, strength: 1 }, smooth: { size: 0.05, strength: 0.6 }, mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 }, remove: { size: 0.04, strength: 1 }, maskAdd: { size: 0.04, strength: 1 }, maskErase: { size: 0.04, strength: 1 } };
     this.g = null;          // active gesture
     this.cursor = null;     // {x,y} image px for outline
     this.flashUntil = 0;
@@ -764,7 +890,8 @@ export class RetouchTool {
       const side = Math.min(this.imgW, this.imgH);
       if (g.mode === 'smooth') this.onOp({ type: 'smooth', r: g.r, strength: g.strength, pts });
       else if (g.mode === 'mosaic') this.onOp({ type: 'mosaic', r: g.r, cell: Math.max(3, (0.008 + g.strength * 0.035) * side), pts });
-      else this.onOp({ type: 'blur', r: g.r, amt: Math.max(2, (0.004 + g.strength * 0.03) * side), pts });
+      else if (g.mode === 'blur') this.onOp({ type: 'blur', r: g.r, amt: Math.max(2, (0.004 + g.strength * 0.03) * side), pts });
+      else this.onOp({ type: g.mode, r: g.r, pts });
     }
     this._draw();
   }

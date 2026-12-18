@@ -55,14 +55,14 @@ const I = {
 // thanh mục dưới: mỗi mục có thể gồm vài bảng con
 const TABS = [
   ['looks', 'Màu phim', I.looks, ['looks']],
-  ['edit', 'Chỉnh sửa', I.adjust, ['adjust', 'light', 'crop']],
+  ['edit', 'Chỉnh sửa', I.adjust, ['adjust', 'light', 'crop', 'erase']],
   ['beauty', 'Làm đẹp', I.beauty, ['beauty']],
   ['blur', 'Phông & mờ', I.blur, ['blur']],
   ['deco', 'Chữ & vẽ', I.text, ['text', 'sticker', 'draw']],
   ['frame', 'Khung', I.frame, ['frame']],
   ['collage', 'Ghép ảnh', I.collage, null],
 ];
-const SUB_NAMES = { adjust: 'Chỉnh màu', light: 'Ánh sáng', crop: 'Cắt xoay', text: 'Chữ', sticker: 'Nhãn dán', draw: 'Vẽ' };
+const SUB_NAMES = { adjust: 'Chỉnh màu', light: 'Ánh sáng', crop: 'Cắt xoay', erase: 'Xoá vật thể', text: 'Chữ', sticker: 'Nhãn dán', draw: 'Vẽ' };
 const groupOf = (tab) => TABS.find((t) => t[3] && t[3].includes(tab));
 // [key, nhãn, min, max]
 const ADJ = [
@@ -110,7 +110,9 @@ const ui = {
   blurMode: 'bokeh',
   faceKey: 'slim',
   lastSub: {},
-  blurBrush: { mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 } },
+  blurBrush: { mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 }, maskAdd: { size: 0.03 }, maskErase: { size: 0.03 } },
+  eraseBrush: { size: 0.04 },
+  maskBrush: null,
 };
 let original = null, work = null, preview = null;
 let base = null; // ảnh sau cắt xoay + xoá mụn, trước khi chỉnh dáng mặt
@@ -567,7 +569,7 @@ function animZoomAt(z, cx, cy) {
   let lastTap = null;
   const local = (e) => { const r = vp.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   const active = () => hasImage && !dom.frame.hidden && ui.tab !== 'crop' && dom.sheet.hidden;
-  const overlayMode = () => (ui.tab === 'draw' || ui.tab === 'beauty' || ui.tab === 'blur' || ui.tab === 'light' ? 'draw' : (ui.tab === 'text' || ui.tab === 'sticker') ? 'select' : 'idle');
+  const overlayMode = () => (ui.tab === 'draw' || ui.tab === 'beauty' || ui.tab === 'blur' || ui.tab === 'erase' || ui.tab === 'light' ? 'draw' : (ui.tab === 'text' || ui.tab === 'sticker') ? 'select' : 'idle');
   const swallow = (e) => { e.stopPropagation(); if (e.cancelable) e.preventDefault(); };
 
   vp.addEventListener('pointerdown', (e) => {
@@ -768,7 +770,7 @@ function layers(b) {
   if (cutSrc && cutSrc !== base && cutSrc !== work) freeCanvas(cutSrc);
   cutSrc = null;
   if (bgOn() && bgReady()) {
-    const o = applyBg(w, maskInfo.mask, state.bg);
+    const o = applyBg(w, curMask(), state.bg);
     if (state.bg.mode === 'fill' && state.bg.fill === 'cut') cutSrc = w; else if (w !== b) freeCanvas(w);
     w = o;
   }
@@ -779,6 +781,40 @@ function layers(b) {
 let maskInfo = { key: null, mask: null }, maskPending = null;
 const bgOn = () => !!(state.bg && state.bg.mode);
 const bgReady = () => maskInfo.key === faceKey() && !!maskInfo.mask;
+// mặt nạ người sau khi áp các nét sửa viền (state.bg.edits, toạ độ ảnh)
+let maskCache = { src: null, key: '', c: null };
+function curMask() {
+  const raw = maskInfo.mask, ed = (state.bg && state.bg.edits) || [];
+  if (!ed.length) return raw;
+  const key = JSON.stringify(ed);
+  if (maskCache.src === raw && maskCache.key === key) return maskCache.c;
+  const c = maskCache.c && maskCache.c.width === raw.width && maskCache.c.height === raw.height ? maskCache.c : makeCanvas(raw.width, raw.height);
+  const x = c.getContext('2d');
+  x.globalCompositeOperation = 'copy'; x.drawImage(raw, 0, 0);
+  const k = raw.width / (base || work).width;
+  for (const e of ed) {
+    x.globalCompositeOperation = e.a ? 'source-over' : 'destination-out';
+    x.lineCap = x.lineJoin = 'round';
+    for (const [wf, al] of [[1.0, 0.35], [0.8, 0.6], [0.6, 1]]) { // viền mềm
+      x.globalAlpha = al; x.strokeStyle = '#fff'; x.fillStyle = '#fff'; x.lineWidth = Math.max(1, e.r * 2 * k * wf);
+      x.beginPath();
+      const p = e.pts;
+      if (p.length <= 2) { x.arc(p[0] * k, p[1] * k, x.lineWidth / 2, 0, Math.PI * 2); x.fill(); continue; }
+      x.moveTo(p[0] * k, p[1] * k);
+      for (let i = 2; i < p.length; i += 2) x.lineTo(p[i] * k, p[i + 1] * k);
+      x.stroke();
+    }
+  }
+  x.globalAlpha = 1; x.globalCompositeOperation = 'source-over';
+  maskCache = { src: raw, key, c };
+  return c;
+}
+function addMaskEdit(op) {
+  if (!bgOn() || !bgReady()) return;
+  state.bg.edits = [...(state.bg.edits || []), { a: op.type === 'maskAdd' ? 1 : 0, r: Math.round(op.r), pts: op.pts.map(Math.round) }];
+  previewBase = null;
+  applyFaceFull(); commit();
+}
 function ensureMask() {
   if (!hasImage) return Promise.resolve(false);
   if (bgReady()) return Promise.resolve(true);
@@ -805,6 +841,8 @@ function ensureMask() {
 }
 async function setBg(bg) {
   const prev = state.bg;
+  if (bg && bg.mode && prev && prev.edits) bg.edits = prev.edits;
+  if (!bg || !bg.mode) ui.maskBrush = null;
   state.bg = bg;
   if (bg && bg.mode && !(await ensureMask())) { state.bg = prev; renderPanel(); return; }
   previewBase = null;
@@ -853,7 +891,7 @@ function previewFace() {
       const x = previewBase.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(base, 0, 0, preview.width, preview.height);
     }
     let out = faceOn() && faceReady() ? applyFace(previewBase, F.scaleFaces(faceInfo.faces, k), state.face) : previewBase;
-    if (bgOn() && bgReady()) { const o2 = applyBg(out, maskInfo.mask, state.bg); if (out !== previewBase) freeCanvas(out); out = o2; }
+    if (bgOn() && bgReady()) { const o2 = applyBg(out, curMask(), state.bg); if (out !== previewBase) freeCanvas(out); out = o2; }
     preview.getContext('2d').drawImage(out, 0, 0);
     if (out !== previewBase) freeCanvas(out);
     hiActive = false;
@@ -1006,6 +1044,30 @@ async function loadForCollage(files) {
   }
   return out;
 }
+function collageMenu() {
+  const c = dom.sheetCard; c.textContent = '';
+  const a = el('<button class="big">🧧 Mẫu Tết 2027 (20 mẫu)</button>'), b = el('<button class="big">Ghép tự do (63 bố cục)</button>'), n = el('<button class="big alt">Huỷ</button>');
+  a.addEventListener('click', () => { closeSheet(); startTemplates(true); });
+  b.addEventListener('click', () => { closeSheet(); startCollage(true); });
+  n.addEventListener('click', closeSheet);
+  c.append(el('<h2>Ghép ảnh</h2>'), el(`<p>${hasImage ? 'Ảnh đang sửa sẽ được đặt vào ô đầu tiên.' : 'Chọn kiểu ghép.'}</p>`), a, b, n);
+  dom.sheet.hidden = false;
+}
+async function currentAsCanvas() {
+  const { blob } = await exportImage('jpg95', 2048);
+  const bmp = await createImageBitmap(blob);
+  const c = makeCanvas(bmp.width, bmp.height); c.getContext('2d').drawImage(bmp, 0, 0); if (bmp.close) bmp.close();
+  return c;
+}
+async function startTemplates(withCurrent) {
+  let initial = null;
+  if (withCurrent && hasImage) { try { busy('Đang chuẩn bị…'); initial = [await currentAsCanvas()]; } catch (e) { console.warn(e); } finally { busy(null); } }
+  const { openTemplates } = await import('./templates-ui.js');
+  openTemplates({
+    loadFiles: loadForCollage, toast, busy, initial,
+    onDone: (canvas) => { ui.fileDate = null; startWith(canvas, {}); setTab('looks'); toast('Xong mẫu Tết. Chỉnh màu, thêm chữ rồi bấm Lưu.'); },
+  });
+}
 async function startCollage(withCurrent) {
   const { openCollage } = await import('./collage-ui.js');
   let initial = null;
@@ -1013,10 +1075,7 @@ async function startCollage(withCurrent) {
     // ảnh đang sửa (đã áp màu, chữ, khung) làm ảnh đầu tiên
     try {
       busy('Đang chuẩn bị…');
-      const { blob } = await exportImage('jpg95', 2048);
-      const bmp = await createImageBitmap(blob);
-      const c = makeCanvas(bmp.width, bmp.height); c.getContext('2d').drawImage(bmp, 0, 0); bmp.close && bmp.close();
-      initial = [c];
+      initial = [await currentAsCanvas()];
     } catch (e) { console.warn(e); } finally { busy(null); }
   }
   openCollage({
@@ -1105,6 +1164,7 @@ function applyCrop() {
   if (!crop || crop.isIdentity()) { toast('Chưa có thay đổi nào để áp dụng.'); return; }
   const t = crop.getTransform();
   state.geom = compose(t, state.geom);
+  if (state.bg && state.bg.edits) state.bg.edits = []; // nét sửa viền theo ảnh cũ
   if (state.retouch.length) state.retouch = transformOps(state.retouch, t.matrix);
   rebake();
   overlay.applyAffine(t.matrix, t.width, t.height);
@@ -1429,21 +1489,43 @@ const panels = {
     p.append(gap(), row);
   },
 
+  erase(p) {
+    const br = ui.eraseBrush;
+    p.append(slider({ label: 'Cỡ cọ', min: 1, max: 100, value: Math.round(br.size / 0.15 * 100), onInput: (v) => { br.size = Math.max(0.006, v / 100 * 0.15); retouch.setBrush({ mode: 'remove', ...br }); }, onChange: () => {} }));
+    const row = el('<div class="row"></div>');
+    const un = el('<button class="chip">Hoàn tác</button>'); un.addEventListener('click', undo);
+    row.append(un, el('<span class="note" style="flex:1;padding:0">Tô kín vật muốn xoá (người lạ, rác, dây điện…). Vật nhỏ trên nền đơn giản cho kết quả tốt nhất; tô nhiều lần nếu còn sót.</span>'));
+    p.append(gap(), row);
+  },
+
   blur(p) {
     const m = ui.blurMode;
     const seg = el('<div class="seg seg4"></div>');
     for (const [k, name] of [['bokeh', 'Xoá phông'], ['fill', 'Đổi nền'], ['mosaic', 'Mosaic'], ['blur', 'Làm mờ']]) {
       const b = el(`<button class="${m === k ? 'on' : ''}">${name}</button>`);
-      b.addEventListener('click', () => { ui.blurMode = k; syncBrushTool(); renderPanel(); });
+      b.addEventListener('click', () => { ui.blurMode = k; ui.maskBrush = null; syncBrushTool(); renderPanel(); });
       seg.append(b);
     }
     p.append(seg, gap());
     const bg = state.bg;
     const offRow = (txt) => {
+      const wrap = el('<div></div>');
+      if (bg && bg.mode) {
+        // sửa chỗ AI tách sai (tóc, tay…)
+        const mr = el('<div class="row" style="margin-bottom:8px"><span class="note" style="padding:0">Sửa viền:</span></div>');
+        for (const [k, name] of [[null, 'Tắt'], ['maskErase', 'Xoá bớt'], ['maskAdd', 'Thêm vào']]) {
+          const b = el(`<button class="chip${ui.maskBrush === k ? ' on' : ''}">${name}</button>`);
+          b.addEventListener('click', () => { ui.maskBrush = k; syncBrushTool(); renderPanel(); });
+          mr.append(b);
+        }
+        wrap.append(mr);
+        if (ui.maskBrush) wrap.append(slider({ label: 'Cỡ cọ', min: 1, max: 100, value: Math.round(ui.blurBrush[ui.maskBrush].size / 0.12 * 100), onInput: (v) => { ui.blurBrush.maskAdd.size = ui.blurBrush.maskErase.size = Math.max(0.004, v / 100 * 0.12); syncBrushTool(); }, onChange: () => {} }));
+      }
       const row = el('<div class="row"></div>');
+      wrap.append(row);
       if (bg && bg.mode) { const off = el('<button class="chip">Bỏ</button>'); off.addEventListener('click', () => setBg(null)); row.append(off); }
-      row.append(el(`<span class="note" style="flex:1;padding:0">${txt}</span>`));
-      return row;
+      row.append(el(`<span class="note" style="flex:1;padding:0">${ui.maskBrush ? (ui.maskBrush === 'maskErase' ? 'Tô lên chỗ nền bị giữ lại nhầm để bỏ đi.' : 'Tô lên phần người bị mất (tóc, tay…) để lấy lại.') : txt}</span>`));
+      return wrap;
     };
     if (m === 'bokeh') {
       const ai = el('<button class="ai-btn">✨ Xoá phông tự động (AI)</button>');
@@ -1650,9 +1732,13 @@ function renderPanelKeepCrop() { renderPanel(); }
 function syncBrushTool() {
   if (!retouch) return;
   const t = ui.tab;
-  const bm = t === 'beauty' && ui.beautyMode !== 'face' ? ui.beautyMode : t === 'blur' && (ui.blurMode === 'mosaic' || ui.blurMode === 'blur') ? ui.blurMode : 'off';
+  let bm = 'off', br = null;
+  if (t === 'beauty' && ui.beautyMode !== 'face') { bm = ui.beautyMode; br = ui.beautyBrush[bm]; }
+  else if (t === 'blur' && (ui.blurMode === 'mosaic' || ui.blurMode === 'blur')) { bm = ui.blurMode; br = ui.blurBrush[bm]; }
+  else if (t === 'blur' && ui.maskBrush && bgOn()) { bm = ui.maskBrush; br = ui.blurBrush[bm]; }
+  else if (t === 'erase') { bm = 'remove'; br = ui.eraseBrush; }
   retouch.setMode(bm);
-  if (bm !== 'off') retouch.setBrush({ mode: bm, ...(t === 'beauty' ? ui.beautyBrush : ui.blurBrush)[bm] });
+  if (bm !== 'off') retouch.setBrush({ mode: bm, ...br });
 }
 function setTab(tab) {
   if (ui.tab === 'crop' && tab !== 'crop') closeCrop();
@@ -1807,7 +1893,7 @@ async function exportImage(fmt, maxSide) {
     if (cut) {
       ctx.drawImage(engine.canvas, 0, 0, w, h);
       ctx.globalCompositeOperation = 'destination-in'; ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(maskInfo.mask, 0, 0, w, h);
+      ctx.drawImage(curMask(), 0, 0, w, h);
       ctx.globalCompositeOperation = 'source-over';
       if (!overlay.isEmpty()) { if (overlay.whenReady) await overlay.whenReady(); overlay.renderTo(ctx, w, h); }
     } else {
@@ -1888,7 +1974,7 @@ async function doExport() {
 /* ---------- Khởi động ---------- */
 function init() {
   try { engine = createEngine(dom.gl); } catch (e) { dom.empty.querySelector('p').textContent = e.message; return; }
-  retouch = new RetouchTool(dom.stage, { onOp: addRetouch });
+  retouch = new RetouchTool(dom.stage, { onOp: (op) => (op.type === 'maskAdd' || op.type === 'maskErase' ? addMaskEdit(op) : addRetouch(op)) });
   overlay = new Overlay(dom.stage, {
     onChange: () => { commitSoon(); },
     onSelect: () => { if (ui.tab === 'text' || ui.tab === 'sticker') renderPanel(); },
@@ -1898,7 +1984,7 @@ function init() {
   $('#btnReset').innerHTML = I.reset; $('#btnCompare').innerHTML = I.compare;
   for (const [id, name, icon, subs] of TABS) {
     const b = el(`<button data-tab="${id}">${icon}<span>${name}</span></button>`);
-    b.addEventListener('click', () => { if (!subs) startCollage(true); else setTab(ui.lastSub[id] || subs[0]); });
+    b.addEventListener('click', () => { if (!subs) collageMenu(); else setTab(ui.lastSub[id] || subs[0]); });
     dom.tabs.append(b);
   }
 
@@ -1906,14 +1992,15 @@ function init() {
   $('#btnOpen').addEventListener('click', () => {
     if (!hasImage) { pick(); return; }
     const c = dom.sheetCard; c.textContent = '';
-    const a = el('<button class="big">Mở ảnh khác</button>'), b = el('<button class="big">Ghép nhiều ảnh</button>'), n = el('<button class="big alt">Huỷ</button>');
+    const a = el('<button class="big">Mở ảnh khác</button>'), b = el('<button class="big">Ghép nhiều ảnh / Mẫu Tết</button>'), n = el('<button class="big alt">Huỷ</button>');
     a.addEventListener('click', () => { closeSheet(); pick(); });
-    b.addEventListener('click', () => { closeSheet(); startCollage(); });
+    b.addEventListener('click', () => { closeSheet(); collageMenu(); });
     n.addEventListener('click', closeSheet);
     c.append(el('<h2>Mở</h2>'), a, b, n);
     dom.sheet.hidden = false;
   });
-  $('#btnCollage').addEventListener('click', startCollage);
+  $('#btnCollage').addEventListener('click', () => startCollage(false));
+  $('#btnTet') && $('#btnTet').addEventListener('click', () => startTemplates(false));
   $('#btnPick').addEventListener('click', pick);
   $('#btnSample').addEventListener('click', () => startWith(sampleImage()));
   dom.file.addEventListener('change', () => { const f = dom.file.files[0]; if (f) openFile(f); });

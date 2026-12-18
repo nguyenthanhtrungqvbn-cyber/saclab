@@ -1,0 +1,22 @@
+/* Mẫu Tết 2027 */
+#tpl { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; background: var(--bg, #0e0e10); padding-left: var(--sal, 0px); padding-right: var(--sar, 0px); }
+#tpl .cl-btn { height: 36px; padding: 0 12px; color: var(--muted, #8d8a84); font-size: 15px; }
+#tpl .tpl-stage { position: relative; flex: 1; min-height: 0; display: grid; place-items: center; touch-action: none; overflow: hidden;
+  background: radial-gradient(circle at 50% 40%, #1d1a18, var(--bg, #0e0e10) 70%); }
+#tpl .tpl-stage canvas { display: block; touch-action: none; border-radius: 4px; box-shadow: 0 10px 36px rgba(0,0,0,.6); }
+#tpl .tpl-panel { flex: none; background: var(--panel, #17171a); border-top: 1px solid var(--line, #2c2c31); padding: 10px 0 calc(var(--sab, 0px) + 8px); }
+#tpl .tpl-chips { padding-bottom: 8px; }
+#tpl .tpl-chips .chip { height: 28px; font-size: 12px; padding: 0 11px; }
+#tpl .tpl-list { gap: 10px; padding-bottom: 6px; }
+#tpl .tpl-look { flex: none; width: 80px; text-align: center; }
+#tpl .tpl-thumb { width: 80px; height: 80px; border-radius: 12px; display: grid; place-items: center; background: var(--raise, #222226); border: 2px solid transparent; overflow: hidden; }
+#tpl .tpl-thumb canvas { display: block; max-width: 72px; max-height: 72px; border-radius: 3px; }
+#tpl .tpl-look.on .tpl-thumb { border-color: var(--accent, #f5b83d); }
+#tpl .tpl-look b { display: block; margin-top: 5px; font-size: 11px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#tpl .tpl-look i { display: block; font-style: normal; font-size: 10px; color: var(--muted, #8d8a84); white-space: nowrap; }
+#tpl .tpl-look.on b { color: var(--accent, #f5b83d); }
+#tpl .tpl-fields { display: flex; flex-direction: column; gap: 6px; padding: 6px 14px 4px; }
+#tpl .tpl-field { display: flex; align-items: center; gap: 10px; }
+#tpl .tpl-field span { width: 70px; flex: none; font-size: 12px; color: var(--muted, #8d8a84); }
+#tpl .tpl-field .field { height: 38px; }
+#tpl .tpl-note { padding-top: 4px; }
