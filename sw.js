@@ -1,6 +1,6 @@
 ﻿/* Sáº¯c Lab service worker â€” offline support.
    Bump VERSION whenever shipped files change so clients pick up the new build. */
-const VERSION = 'saclab-v22';
+const VERSION = 'saclab-v23';
 
 const CORE = [
   './',
@@ -25,6 +25,7 @@ const CORE = [
   './js/segment.js',
   './js/makeup.js',
   './js/library.js',
+  './js/fuji-lut.js',
   './js/exif-write.js',
   './js/templates.js',
   './js/templates-ui.js',

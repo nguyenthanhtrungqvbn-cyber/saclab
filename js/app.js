@@ -1341,7 +1341,15 @@ const panels = {
       tile('', 'Nhập LUT', 'file .cube', el(`<span class="none">${I.plus}</span>`), false, () => dom.cube.click());
     }
     tile('', 'Gốc', 'Không màu', thumbFor('__none'), !state.lookId, () => { state.lookId = null; syncLook(); render(); commit(); renderPanel(); });
-    const src = ui.lookGroup === 'custom' ? customLooks : LOOKS.filter((l) => l.group === ui.lookGroup);
+    if (ui.lookGroup === 'fuji') {
+      const real = customLooks.filter((l) => l.group === 'fujiReal');
+      if (!real.length) tile('', 'LUT chính hãng', 'nhập gói .zip', el(`<span class="none">${I.plus}</span>`), false, () => dom.fujiZip.click());
+      for (const l of real) tile(l.id, '★ ' + l.name, l.sub, thumbFor(l.id), state.lookId === l.id, () => {
+        if (state.lookId !== l.id) { state.lookId = l.id; state.lookAmt = 1; }
+        syncLook(); render(); commit(); renderPanel();
+      });
+    }
+    const src = ui.lookGroup === 'custom' ? customLooks.filter((l) => l.group === 'custom') : LOOKS.filter((l) => l.group === ui.lookGroup);
     for (const l of src) {
       tile(l.id, l.name, l.sub, thumbFor(l.id), state.lookId === l.id, () => {
         if (state.lookId !== l.id) { state.lookId = l.id; state.lookAmt = 1; }
@@ -1350,7 +1358,12 @@ const panels = {
     }
     p.append(list);
     p.append(slider({ label: 'Cường độ', min: 0, max: 100, value: Math.round(state.lookAmt * 100), onInput: (v) => { state.lookAmt = v / 100; render(); } }));
-    if (ui.lookGroup === 'fuji') p.append(el('<div class="note">Màu mô phỏng theo phong cách phim Fujifilm, không phải thuật toán gốc của hãng.</div>'));
+    if (ui.lookGroup === 'fuji') {
+      const real = customLooks.some((l) => l.group === 'fujiReal');
+      const n = el(`<div class="note">${real ? '★ = LUT chính hãng Fujifilm (bạn đã nhập, chỉ nằm trên máy này), quy đổi tương đối so với PROVIA. Các màu còn lại là công thức mô phỏng của app.' : 'Các màu dưới đây là công thức mô phỏng của app. Muốn màu chính hãng: tải gói LUT miễn phí ở fujifilm-x.com (Hỗ trợ → Tải về → 3D LUT, chọn GFX ETERNA 55) rồi bấm “LUT chính hãng” để nhập file .zip.'}</div>`);
+      p.append(n);
+      if (real) { const b = el('<div class="row"><button class="chip">Nhập lại gói LUT Fujifilm</button></div>'); $('button', b).addEventListener('click', () => dom.fujiZip.click()); p.append(b); }
+    }
     if (ui.lookGroup === 'custom' && state.lookId && customLooks.some((l) => l.id === state.lookId)) {
       const del = el('<div class="row"><button class="chip danger">Xoá LUT đang chọn</button></div>');
       $('button', del).addEventListener('click', () => removeCustom(state.lookId));
@@ -2122,9 +2135,27 @@ async function idbDo(mode, fn) {
     return await new Promise((res, rej) => { const tx = db.transaction('luts', mode); const rq = fn(tx.objectStore('luts')); tx.oncomplete = () => res(rq && rq.result); tx.onerror = () => rej(tx.error); });
   } catch (e) { console.warn('IndexedDB', e); return null; }
 }
-function addCustom(id, name, text) {
+function addCustom(id, name, text, atlas) {
+  if (atlas) { customLooks.push({ id, group: 'fujiReal', name, sub: 'LUT Fujifilm', lut: { data: atlas, n: 33 } }); return; }
   const lut = parseCube(text);
   customLooks.push({ id, group: 'custom', name, sub: `LUT ${lut.n}³`, lut });
+}
+async function importFuji(files) {
+  busy('Đang đọc gói LUT Fujifilm…'); await nextFrame();
+  try {
+    const { importFujiLuts } = await import('./fuji-lut.js');
+    const res = await importFujiLuts(files, (m) => busy(m));
+    for (const l of customLooks.filter((x) => x.group === 'fujiReal')) idbDo('readwrite', (s) => s.delete(l.id));
+    for (let i = customLooks.length - 1; i >= 0; i--) if (customLooks[i].group === 'fujiReal') customLooks.splice(i, 1);
+    for (const r of res) {
+      const id = 'fuji-' + r.key;
+      addCustom(id, r.name, null, r.lut.data);
+      idbDo('readwrite', (s) => s.put({ id, name: r.name, atlas: r.lut.data }));
+      if (hasImage) drawThumb(customLooks[customLooks.length - 1]);
+    }
+    ui.lookGroup = 'fuji'; renderPanel();
+    toast(`Đã thêm ${res.length} màu phim Fujifilm chính hãng.`, 3500);
+  } catch (e) { console.error(e); toast(e.message || 'Không đọc được gói LUT.', 5000); } finally { busy(null); }
 }
 async function importCube(file) {
   try {
@@ -2148,7 +2179,7 @@ function removeCustom(id) {
 }
 async function loadCustom() {
   const rows = await idbDo('readonly', (s) => s.getAll());
-  for (const r of rows || []) { try { addCustom(r.id, r.name, r.text); } catch { /* bỏ qua LUT hỏng */ } }
+  for (const r of rows || []) { try { addCustom(r.id, r.name, r.text, r.atlas); } catch { /* bỏ qua LUT hỏng */ } }
 }
 
 /* ---------- Xuất ảnh ---------- */
@@ -2398,6 +2429,8 @@ function init() {
   $('#btnSample').addEventListener('click', () => startWith(sampleImage()));
   dom.file.addEventListener('change', () => { const f = dom.file.files[0]; if (f) openFile(f); });
   dom.cube.addEventListener('change', () => { const f = dom.cube.files[0]; dom.cube.value = ''; if (f) importCube(f); });
+  dom.fujiZip = el('<input type="file" accept=".zip,.cube,application/zip" multiple hidden>'); document.body.append(dom.fujiZip);
+  dom.fujiZip.addEventListener('change', () => { const fs = [...dom.fujiZip.files]; dom.fujiZip.value = ''; if (fs.length) importFuji(fs); });
   $('#btnUndo').addEventListener('click', undo);
   $('#btnRedo').addEventListener('click', redo);
   $('#btnSave').addEventListener('click', () => { if (ui.tab === 'crop') setTab('looks'); clearTimeout(commitTimer); commit(); saveSheet(); });
