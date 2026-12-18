@@ -241,7 +241,7 @@ function batchApply() {
           engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, fxAmt: state.light && state.light.id ? state.light.amt : 0 });
           const o = makeCanvas(w, h); o.getContext('2d').drawImage(engine.canvas, 0, 0);
           let blob = await new Promise((res) => o.toBlob(res, 'image/jpeg', 0.92));
-          if (blob && window.__keepExif) blob = await window.__keepExif(files[i], blob, w, h);
+          if (blob) { try { const m = await import('./exif-write.js'); const seg = await m.extractExifSegment(files[i]); if (seg) blob = await m.injectExif(blob, seg, { width: w, height: h }); } catch (_) {} }
           freeCanvas(o); freeCanvas(c);
           if (blob) out.push(new File([blob], files[i].name.replace(/\.[^.]+$/, '') + '-mmlab.jpg', { type: 'image/jpeg' }));
         } catch (e) { console.warn(e); }
@@ -513,9 +513,34 @@ function syncHiRes() {
   useSource();
   renderNow();
 }
+let raw16 = null, raw16Cache = null;
+const pristine = () => !!raw16 && work === original && engine.setSourceFloat;
+// thu/phóng dữ liệu 16-bit RGBA (song tuyến, lấy trung bình khi thu nhỏ nhiều)
+function resample16(r, dw, dh) {
+  if (r.w === dw && r.h === dh) return r.data16;
+  const out = new Uint16Array(dw * dh * 4), d = r.data16, sw = r.w, sh = r.h;
+  const fx = sw / dw, fy = sh / dh, nx = Math.max(1, Math.round(fx)), ny = Math.max(1, Math.round(fy));
+  for (let y = 0; y < dh; y++) {
+    const y0 = Math.min(sh - ny, Math.floor(y * fy));
+    for (let x = 0; x < dw; x++) {
+      const x0 = Math.min(sw - nx, Math.floor(x * fx));
+      let a = 0, b = 0, c = 0;
+      for (let j = 0; j < ny; j++) { let i = ((y0 + j) * sw + x0) * 4; for (let k = 0; k < nx; k++, i += 4) { a += d[i]; b += d[i + 1]; c += d[i + 2]; } }
+      const n = nx * ny, o = (y * dw + x) * 4;
+      out[o] = a / n; out[o + 1] = b / n; out[o + 2] = c / n; out[o + 3] = 65535;
+    }
+  }
+  return out;
+}
+function source16(w, h) {
+  if (raw16Cache && raw16Cache.w === w && raw16Cache.h === h) return raw16Cache.data;
+  const data = resample16(raw16, w, h);
+  if (w * h <= 4e6) raw16Cache = { w, h, data };
+  return data;
+}
 function useSource() {
   const src = hiActive && previewHi ? previewHi : preview;
-  engine.setSource(src, src.width, src.height);
+  if (!(pristine() && engine.setSourceFloat(source16(src.width, src.height), src.width, src.height))) engine.setSource(src, src.width, src.height);
   engine.setSize(src.width, src.height);
   syncLight();
   syncMaskTex();
@@ -1051,20 +1076,32 @@ async function openFile(file) {
     const infoP = infoFromFile(file);
     ui.fileDate = null;
     if (file.lastModified) { const d = new Date(file.lastModified), z = (n) => String(n).padStart(2, '0'); ui.fileDate = `${d.getFullYear()}.${z(d.getMonth() + 1)}.${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`; }
+    const segP = import('./exif-write.js').then((m) => m.extractExifSegment(file)).catch(() => null);
     const canvas = await decodeToCanvas(file);
+    const raw = lastRaw; lastRaw = null;
     startWith(canvas, await infoP);
+    ui.exifSeg = await segP;
+    ui.src = { file, name: file.name || 'Ảnh', raw: !!raw || /\.(dng|cr2|cr3|nef|arw|raf|orf|rw2|pef|srw|nrw|3fr|iiq|rwl|x3f|erf|kdc|dcr|mrw|srf|sr2)$/i.test(file.name || '') };
+    raw16 = raw; raw16Cache = null;
+    ui.rawOpts = raw ? { wb: 'camera', temp: (raw.asShot && raw.asShot.temp) || 5500, tint: (raw.asShot && raw.asShot.tint) || 0, highlight: 2 } : null;
+    if (raw) { useSource(); render(); renderPanel(); }
   } catch (e) {
     console.error(e);
     toast(e && e.message && e.message !== 'decode' ? e.message : 'Không mở được file này. Hãy thử ảnh JPEG, PNG, HEIC hoặc file RAW khác.', 4500);
   } finally { busy(null); }
 }
-async function decodeToCanvas(file) {
+let lastRaw = null; // { data16, w, h, asShot } của lần giải mã RAW gần nhất
+async function decodeToCanvas(file, rawOpts = null) {
     const { isRawFile, decodeRaw } = await import('./raw.js');
     let canvas;
+    lastRaw = null;
     if (isRawFile(file)) {
       busy('Đang giải mã RAW… (có thể mất 10–30 giây)');
       await nextFrame();
-      const r = await decodeRaw(file, {});
+      let r;
+      try { r = await decodeRaw(file, { bits: 16, highlight: 2, halfSize: 'auto', maxPixels: 8e6, ...(rawOpts || {}) }); }
+      catch (e) { console.warn('RAW 16-bit lỗi, thử 8-bit', e); r = await decodeRaw(file, {}); }
+      if (r.data16 && r.bits === 16) lastRaw = { data16: r.data16, w: r.width, h: r.height, asShot: r.meta && r.meta.asShot };
       const full = makeCanvas(r.width, r.height);
       full.getContext('2d').putImageData(new ImageData(r.data, r.width, r.height), 0, 0);
       const [w, h] = fitMax(r.width, r.height);
@@ -1144,6 +1181,7 @@ function startWith(canvas, info) {
   state = newState();
   faceInfo = { key: null, faces: null }; previewBase = null; base = null;
   maskInfo = { key: null, mask: null }; cutSrc = null; preStretch = null; preOwned = false;
+  raw16 = null; raw16Cache = null; ui.exifSeg = null; ui.src = null; ui.rawOpts = null; ui.libId = null; ui.libOrig = null;
   ui.exifFound = !!(info && (info.camera || info.shot || info.date));
   if (info) Object.assign(state.frame.info, info);
   if (!state.frame.info.camera && /iPhone/.test(navigator.userAgent)) state.frame.info.camera = 'iPhone';
@@ -1368,6 +1406,7 @@ const panels = {
     }
     if (ui.adjMode === 'local') { localPanel(p); return; }
     if (ui.adjMode === 'basic') {
+      if (ui.rawOpts) rawPanel(p);
       const auto = el('<div class="row"><button class="chip solid">✨ Tự động</button><span class="note" style="flex:1;padding:0">Tự đặt sáng, tương phản, màu; chỉnh tay tiếp được.</span></div>');
       $('button', auto).addEventListener('click', autoAdjust);
       p.append(auto, gap());
@@ -2126,7 +2165,8 @@ async function exportImage(fmt, maxSide) {
   if (k < 1) { tmp = makeCanvas(w, h); const c = tmp.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(src, 0, 0, w, h); src = tmp; }
   const out = cut ? makeCanvas(w, h) : makeCanvas(Math.max(w, Math.round(f.W * k)), Math.max(h, Math.round(f.H * k)));
   try {
-    engine.setSource(src, w, h); engine.setSize(w, h);
+    if (!(!cut && pristine() && engine.setSourceFloat(resample16(raw16, w, h), w, h))) engine.setSource(src, w, h);
+    engine.setSize(w, h);
     if (state.light && state.light.id) { const fc = makeCanvas(w, h); lightTo(fc); }
     const p3 = !cut && ui.save.p3 && fmt !== 'png' && engine.supportsP3 && engine.setColorSpace('display-p3');
     p3On = !!p3;
@@ -2162,8 +2202,11 @@ async function exportImage(fmt, maxSide) {
   }
   const type = fmt === 'png' ? 'image/png' : 'image/jpeg';
   const q = fmt === 'jpg85' ? 0.85 : 0.95;
-  const blob = await new Promise((res) => out.toBlob(res, type, q));
+  let blob = await new Promise((res) => out.toBlob(res, type, q));
   const dims = [out.width, out.height];
+  if (blob && type === 'image/jpeg' && ui.exifSeg && ui.keepExif !== false) {
+    try { const m = await import('./exif-write.js'); blob = await m.injectExif(blob, ui.exifSeg, { width: dims[0], height: dims[1] }); } catch (e) { console.warn('EXIF', e); }
+  }
   freeCanvas(out);
   if (!blob) throw new Error('Không tạo được ảnh. Hãy thử kích thước nhỏ hơn.');
   return { blob, dims, ext: fmt === 'png' ? 'png' : 'jpg' };
@@ -2190,6 +2233,11 @@ function saveSheet() {
     $('button', t).addEventListener('click', () => { ui.save.p3 = !ui.save.p3; saveSheet(); });
     c.append(el('<div class="lbl">Màu</div>'), t);
   }
+  if (ui.exifSeg) {
+    const t = el(`<div class="opts"><button class="chip${ui.keepExif !== false ? ' on' : ''}">${ui.keepExif !== false ? '✓ ' : ''}Giữ thông tin máy chụp (EXIF, GPS)</button></div>`);
+    $('button', t).addEventListener('click', () => { ui.keepExif = ui.keepExif === false; saveSheet(); });
+    c.append(el('<div class="lbl">Thông tin ảnh</div>'), t);
+  }
   const go = el('<button class="big">Xuất ảnh</button>'), no = el('<button class="big alt">Huỷ</button>');
   go.addEventListener('click', doExport); no.addEventListener('click', closeSheet);
   c.append(go, no);
@@ -2201,6 +2249,7 @@ async function doExport() {
   await nextFrame();
   try {
     const { blob, dims, ext } = await exportImage(ui.save.fmt, ui.save.size);
+    saveToLibrary(blob).catch((e) => { console.warn(e); toast(e.message || 'Không lưu được vào Thư viện.', 4000); });
     const name = `saclab-${new Date().toISOString().replace(/[-:T]/g, '').slice(0, 14)}.${ext}`;
     const file = new File([blob], name, { type: blob.type });
     outUrl = URL.createObjectURL(blob);
@@ -2217,6 +2266,100 @@ async function doExport() {
     c.append(dl, done, el('<p style="margin:12px 0 0;text-align:center">Trên iPhone: chọn “Lưu hình ảnh” trong bảng chia sẻ, hoặc nhấn giữ vào ảnh.</p>'));
     dom.sheet.hidden = false;
   } catch (e) { console.error(e); toast(e.message || 'Xuất ảnh thất bại.', 4000); } finally { busy(null); }
+}
+
+/* ---------- Thư viện ảnh đã sửa (IndexedDB) ---------- */
+const b64 = (u8) => { let s = ''; for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(s); };
+const unb64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+async function saveToLibrary(outBlob) {
+  if (!hasImage) return;
+  const L = await import('./library.js');
+  let orig = ui.src && !ui.src.raw && ui.src.file && ui.src.file.size < L.MAX_ORIGINAL_BYTES ? ui.src.file : null;
+  if (!orig || ui.libOrig) orig = ui.libOrig || await new Promise((r) => original.toBlob(r, 'image/jpeg', 0.95));
+  const bmp = await createImageBitmap(outBlob);
+  const thumb = await L.makeThumb(bmp, 360, 0.8); if (bmp.close) bmp.close();
+  const extra = { exif: ui.exifSeg ? b64(ui.exifSeg) : null, fileDate: ui.fileDate };
+  const id = await L.saveProject({
+    id: ui.libId || undefined, original: ui.libId ? undefined : orig, thumb,
+    state: { ...JSON.parse(JSON.stringify(state)), _extra: extra }, overlay: overlay.getState(),
+    name: (ui.src && ui.src.name) || 'Ảnh', w: original.width, h: original.height,
+  });
+  if (!ui.libId) { ui.libId = id; L.requestPersistence().catch(() => {}); }
+}
+async function openLibrary() {
+  const L = await import('./library.js');
+  const c = dom.sheetCard; c.textContent = '';
+  let items = [];
+  try { items = await L.listProjects(); } catch (e) { toast(e.message || 'Không mở được Thư viện.', 4000); return; }
+  c.append(el('<h2>Thư viện</h2>'), el(`<p>${items.length ? 'Ảnh đã lưu, chạm để mở lại và sửa tiếp. Giữ lâu để xoá.' : 'Chưa có ảnh nào. Mỗi lần bấm Lưu, ảnh và các bước chỉnh sẽ được giữ ở đây.'}</p>`));
+  const grid = el('<div class="lib-grid"></div>');
+  const urls = [];
+  for (const it of items) {
+    const u = it.thumb ? URL.createObjectURL(it.thumb) : ''; urls.push(u);
+    const d = new Date(it.updatedAt), z = (n) => String(n).padStart(2, '0');
+    const b = el(`<button class="lib-item"><img alt="" src="${u}"><span>${z(d.getDate())}/${z(d.getMonth() + 1)} ${z(d.getHours())}:${z(d.getMinutes())}</span></button>`);
+    let t = 0, long = false;
+    b.addEventListener('pointerdown', () => { long = false; t = setTimeout(async () => {
+      long = true;
+      if (!confirm('Xoá ảnh này khỏi Thư viện? Không khôi phục được.')) return;
+      await L.deleteProject(it.id); if (ui.libId === it.id) ui.libId = null; openLibrary();
+    }, 650); });
+    for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(ev, () => clearTimeout(t));
+    b.addEventListener('contextmenu', (e) => e.preventDefault());
+    b.addEventListener('click', () => { if (!long) { urls.forEach((x) => x && URL.revokeObjectURL(x)); closeSheet(); openFromLibrary(it.id); } });
+    grid.append(b);
+  }
+  if (items.length) c.append(grid);
+  try { const e = await L.storageEstimate(); if (e && e.quota) c.append(el(`<p style="margin-top:10px">Đã dùng ${(e.usage / 1048576).toFixed(0)} MB / ${(e.quota / 1048576).toFixed(0)} MB. Thêm app vào Màn hình chính để Safari không tự xoá dữ liệu.</p>`)); } catch (_) {}
+  const n = el('<button class="big alt">Đóng</button>'); n.addEventListener('click', () => { urls.forEach((x) => x && URL.revokeObjectURL(x)); closeSheet(); });
+  c.append(n);
+  dom.sheet.hidden = false;
+}
+async function openFromLibrary(id) {
+  busy('Đang mở…'); await nextFrame();
+  try {
+    const L = await import('./library.js');
+    const p = await L.loadProject(id);
+    if (!p || !p.original) throw new Error('Không tìm thấy ảnh trong Thư viện.');
+    const file = new File([p.original], p.name || 'anh.jpg', { type: p.original.type || 'image/jpeg' });
+    const canvas = await decodeToCanvas(file); lastRaw = null;
+    const extra = (p.state && p.state._extra) || {};
+    ui.fileDate = extra.fileDate || null;
+    startWith(canvas, {});
+    ui.libId = id; ui.libOrig = p.original; ui.src = { file, name: p.name, raw: false };
+    if (extra.exif) ui.exifSeg = unb64(extra.exif);
+    const st = { ...p.state }; delete st._extra;
+    st.params = { ...DEFAULT_PARAMS, ...st.params };
+    restore(JSON.stringify({ s: st, o: p.overlay }));
+    history = []; hIndex = -1; commit();
+    toast('Đã mở lại. Sửa tiếp rồi bấm Lưu để cập nhật.');
+  } catch (e) { console.error(e); toast(e.message || 'Không mở được.', 4000); } finally { busy(null); }
+}
+
+/* ---------- RAW: cân bằng trắng, cứu vùng cháy (giải mã lại) ---------- */
+async function redecodeRaw() {
+  if (!ui.src || !ui.src.file || !ui.rawOpts) return;
+  const o = ui.rawOpts;
+  busy('Đang giải mã lại RAW…'); await nextFrame();
+  try {
+    const canvas = await decodeToCanvas(ui.src.file, { wb: o.wb === 'custom' ? { temp: o.temp, tint: o.tint } : o.wb, highlight: o.highlight });
+    const raw = lastRaw; lastRaw = null;
+    if (original && original !== canvas) { if (work === original) work = null; freeCanvas(original); }
+    original = canvas; raw16 = raw; raw16Cache = null;
+    faceInfo = { key: null, faces: null }; maskInfo = { key: null, mask: null }; previewBase = null;
+    rebake(); render();
+  } catch (e) { console.error(e); toast('Không giải mã lại được RAW.', 4000); } finally { busy(null); }
+}
+function rawPanel(p) {
+  const o = ui.rawOpts;
+  p.append(el(`<div class="lbl" style="margin:0 0 6px">File RAW${raw16 ? ' · 16-bit' : ''}</div>`));
+  p.append(chips([['WB theo máy', 'camera'], ['WB tự động', 'auto'], ['WB tự chỉnh', 'custom']], (q) => q[1] === o.wb, (q) => { o.wb = q[1]; redecodeRaw().then(renderPanel); }));
+  if (o.wb === 'custom') {
+    p.append(slider({ label: 'Nhiệt độ (K)', min: 2500, max: 10000, step: 50, value: Math.round(o.temp), onInput: (v) => { o.temp = v; }, onChange: () => redecodeRaw() }));
+    p.append(slider({ label: 'Tint', min: -100, max: 100, value: Math.round(o.tint), onInput: (v) => { o.tint = v; }, onChange: () => redecodeRaw() }));
+  }
+  p.append(chips([['Vùng cháy: cắt', 0], ['Hoà', 2], ['Dựng lại', 5]], (q) => q[1] === o.highlight, (q) => { o.highlight = q[1]; redecodeRaw().then(renderPanel); }));
+  p.append(gap());
 }
 
 /* ---------- Khởi động ---------- */
@@ -2240,15 +2383,17 @@ function init() {
   $('#btnOpen').addEventListener('click', () => {
     if (!hasImage) { pick(); return; }
     const c = dom.sheetCard; c.textContent = '';
-    const a = el('<button class="big">Mở ảnh khác</button>'), b = el('<button class="big">Ghép nhiều ảnh / Mẫu Tết</button>'), n = el('<button class="big alt">Huỷ</button>');
+    const a = el('<button class="big">Mở ảnh khác</button>'), b = el('<button class="big">Ghép nhiều ảnh / Mẫu Tết</button>'), lb = el('<button class="big">Thư viện ảnh đã sửa</button>'), n = el('<button class="big alt">Huỷ</button>');
     a.addEventListener('click', () => { closeSheet(); pick(); });
     b.addEventListener('click', () => { closeSheet(); collageMenu(); });
     n.addEventListener('click', closeSheet);
-    c.append(el('<h2>Mở</h2>'), a, b, n);
+    lb.addEventListener('click', () => { closeSheet(); openLibrary(); });
+    c.append(el('<h2>Mở</h2>'), a, lb, b, n);
     dom.sheet.hidden = false;
   });
   $('#btnCollage').addEventListener('click', () => startCollage(false));
   $('#btnTet') && $('#btnTet').addEventListener('click', () => startTemplates(false));
+  $('#btnLib') && $('#btnLib').addEventListener('click', openLibrary);
   $('#btnPick').addEventListener('click', pick);
   $('#btnSample').addEventListener('click', () => startWith(sampleImage()));
   dom.file.addEventListener('change', () => { const f = dom.file.files[0]; if (f) openFile(f); });

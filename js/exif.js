@@ -275,7 +275,11 @@ async function parseJpeg(src, start, end, raw) {
     if (m === 0xe1 && len >= 14) {
       const s = await src.bytes(p + 4, 6);
       if (s && ascii(s, 0, 4) === 'Exif') {
-        if (await parseTiffFull(src, p + 10, raw)) return true;
+        if (await parseTiffFull(src, p + 10, raw)) {
+          // Remember the self-contained TIFF payload (used by exif-write.js to carry EXIF over on export).
+          if (!raw.payload) raw.payload = { src, start: p + 10, len: len - 8 };
+          return true;
+        }
       }
     }
     p += 2 + len;
@@ -476,7 +480,10 @@ async function parseHeif(src, raw) {
   if (pstart < 0 || pstart >= psrc.size) return false;
   plen = Math.min(plen, psrc.size - pstart);
   const t = await tiffInPayload(psrc, pstart, plen, true);
-  return t >= 0 && parseTiffFull(psrc, t, raw);
+  if (t < 0) return false;
+  const ok = await parseTiffFull(psrc, t, raw);
+  if (ok && !raw.payload) raw.payload = { src: psrc, start: t, len: pstart + plen - t };
+  return ok;
 }
 
 const CANON_UUID = '85c0b687820f11e08111f4ce462b6a48';
@@ -572,13 +579,52 @@ function build(raw) {
 }
 
 export async function readExif(file) {
-  const raw = { main: {}, gps: {}, found: false };
+  const raw = await collect(file);
+  try {
+    return raw && raw.found ? build(raw) : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+/**
+ * Detailed read for exif-write.js:
+ *   { info,            // same object readExif() returns (or null)
+ *     tags: {main, gps},   // raw decoded tag values keyed by numeric tag id (rationals as numbers)
+ *     container,       // 'jpeg' | 'raf' | 'png' | 'webp' | 'heif' | 'cr3' | 'tiff' | null
+ *     tiff }           // Uint8Array copy of a self-contained EXIF TIFF block (JPEG APP1 / RAF preview
+ *                      // JPEG / HEIF / PNG / WebP), or null (TIFF-based RAW, CR3, or > maxTiffBytes)
+ */
+export async function readExifDetailed(file, { maxTiffBytes = 65527 } = {}) {
+  const raw = await collect(file);
+  if (!raw) return { info: null, tags: { main: {}, gps: {} }, container: null, tiff: null };
+  let info = null;
+  try { info = raw.found ? build(raw) : null; } catch (e) { info = null; }
+  let tiff = null;
+  try {
+    const p = raw.payload;
+    if (p && p.len > 8 && p.len <= maxTiffBytes) {
+      const b = await p.src.bytes(p.start, p.len);
+      if (b) tiff = b.slice();
+    }
+  } catch (e) { tiff = null; }
+  return { info, tags: { main: raw.main, gps: raw.gps }, container: raw.container || null, tiff };
+}
+
+async function collect(file) {
+  const raw = { main: {}, gps: {}, found: false, payload: null, container: null };
   try {
     if (!file || typeof file.slice !== 'function' || !(file.size > 8)) return null;
     const src = makeSrc(file);
     const h = await src.bytes(0, Math.min(64, src.size));
     if (!h) return null;
     const s4 = ascii(h, 0, 4);
+    raw.container = h[0] === 0xff && h[1] === 0xd8 ? 'jpeg'
+      : ascii(h, 0, 15) === 'FUJIFILMCCD-RAW' ? 'raf'
+      : s4 === '\x89PNG' ? 'png'
+      : s4 === 'RIFF' ? 'webp'
+      : ascii(h, 4, 4) === 'ftyp' ? (ascii(h, 8, 4) === 'crx ' ? 'cr3' : 'heif')
+      : (h[0] === 0x49 && h[1] === 0x49) || (h[0] === 0x4d && h[1] === 0x4d) ? 'tiff' : null;
     if (h[0] === 0xff && h[1] === 0xd8) {
       await parseJpeg(src, 0, src.size, raw);
     } else if (ascii(h, 0, 15) === 'FUJIFILMCCD-RAW') {
@@ -600,11 +646,7 @@ export async function readExif(file) {
   } catch (e) {
     /* fall through with whatever was collected */
   }
-  try {
-    return raw.found ? build(raw) : null;
-  } catch (e) {
-    return null;
-  }
+  return raw;
 }
 
 // ---------------------------------------------------------------- formatting

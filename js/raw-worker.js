@@ -1,10 +1,13 @@
 // raw-worker.js — Web Worker (ES module) giải mã ảnh RAW bằng LibRaw (wasm) + tìm JPEG nhúng.
 //
 // Giao thức (postMessage):
-//   vào : { cmd: 'decode',  buffer: ArrayBuffer, maxPixels?: number }
+//   vào : { cmd: 'decode',  buffer: ArrayBuffer, maxPixels?: number,
+//           bits?: 8|16, wb?: 'camera'|'auto'|[r,g,b,g2]|{temp,tint}, highlight?: 0..9,
+//           gamma?: 'default'|'srgb'|'linear', halfSize?: 'auto'|true|false }
 //         { cmd: 'preview', buffer: ArrayBuffer }
 //   ra  : { type: 'progress', value: 0..1, stage: string }
-//         { type: 'result',  width, height, data: ArrayBuffer (RGBA 8-bit), meta }
+//         { type: 'result',  width, height, data: ArrayBuffer (RGBA 8-bit),
+//           data16?: ArrayBuffer (RGBA 16-bit, chỉ khi bits=16), bits, meta }
 //         { type: 'preview', candidates: [{ jpeg: ArrayBuffer, width, height, orientation }] }
 //         { type: 'error',   phase: 'init' | 'decode' | 'preview', message }
 //
@@ -142,6 +145,169 @@ export function toRGBA(src, width, height, colors, maxPixels = DEFAULT_MAX_PIXEL
 	return { width: ow, height: oh, data: out };
 }
 
+/**
+ * Như toRGBA nhưng nguồn là 16-bit (Uint16Array RGB/Gray/4 kênh). Trả về CẢ HAI bản RGBA:
+ * data16 (Uint16Array, alpha = 65535) và data (Uint8ClampedArray, làm tròn v*255/65535)
+ * trong cùng một vòng lặp, để không phải giải mã RAW hai lần.
+ */
+export function toRGBA16(src, width, height, colors, maxPixels = DEFAULT_MAX_PIXELS) {
+	if (colors !== 1 && colors !== 3 && colors !== 4) throw new Error('Số kênh màu không hỗ trợ: ' + colors);
+	const px = width * height;
+	const mono = colors === 1;
+	const step = colors;
+	const to8 = (v) => (v * 255 + 32767) / 65535 | 0;
+	if (px <= maxPixels) {
+		const d16 = new Uint16Array(px * 4);
+		const d8 = new Uint8ClampedArray(px * 4);
+		for (let i = 0, j = 0; j < px * 4; i += step, j += 4) {
+			const r = src[i], g = mono ? r : src[i + 1], b = mono ? r : src[i + 2];
+			d16[j] = r; d16[j + 1] = g; d16[j + 2] = b; d16[j + 3] = 65535;
+			d8[j] = to8(r); d8[j + 1] = to8(g); d8[j + 2] = to8(b); d8[j + 3] = 255;
+		}
+		return { width, height, data16: d16, data: d8 };
+	}
+	const s = Math.sqrt(maxPixels / px);
+	const ow = Math.max(1, Math.floor(width * s)), oh = Math.max(1, Math.floor(height * s));
+	const d16 = new Uint16Array(ow * oh * 4);
+	const d8 = new Uint8ClampedArray(ow * oh * 4);
+	const xs = new Int32Array(ow + 1), ys = new Int32Array(oh + 1);
+	for (let x = 0; x <= ow; x++) xs[x] = Math.min(width, Math.round(x * width / ow));
+	for (let y = 0; y <= oh; y++) ys[y] = Math.min(height, Math.round(y * height / oh));
+	for (let y = 0; y < oh; y++) {
+		const y0 = ys[y], y1 = Math.max(ys[y + 1], y0 + 1);
+		for (let x = 0; x < ow; x++) {
+			const x0 = xs[x], x1 = Math.max(xs[x + 1], x0 + 1);
+			let r = 0, g = 0, b = 0;
+			for (let yy = y0; yy < y1; yy++) {
+				let i = (yy * width + x0) * step;
+				for (let xx = x0; xx < x1; xx++, i += step) {
+					r += src[i];
+					if (!mono) { g += src[i + 1]; b += src[i + 2]; }
+				}
+			}
+			const n = (y1 - y0) * (x1 - x0);
+			const j = (y * ow + x) * 4;
+			const R = (r / n + 0.5) | 0;
+			const G = mono ? R : (g / n + 0.5) | 0;
+			const B = mono ? R : (b / n + 0.5) | 0;
+			d16[j] = R; d16[j + 1] = G; d16[j + 2] = B; d16[j + 3] = 65535;
+			d8[j] = to8(R); d8[j + 1] = to8(G); d8[j + 2] = to8(B); d8[j + 3] = 255;
+		}
+	}
+	return { width: ow, height: oh, data16: d16, data: d8 };
+}
+
+// ---------------------------------------------------------------------------
+// Cân bằng trắng theo nhiệt độ màu (K) + tint -> hệ số nhân kênh của cảm biến (userMul)
+// ---------------------------------------------------------------------------
+
+// XYZ (D65) -> sRGB tuyến tính
+const XYZ_TO_SRGB = [
+	[3.2404542, -1.5371385, -0.4985314],
+	[-0.9692660, 1.8760108, 0.0415560],
+	[0.0556434, -0.2040259, 1.0572252],
+];
+
+function inv3(m) {
+	const [a, b, c] = m[0], [d, e, f] = m[1], [g, h, i] = m[2];
+	const A = e * i - f * h, B = -(d * i - f * g), C = d * h - e * g;
+	const det = a * A + b * B + c * C;
+	if (!det || !isFinite(det)) return null;
+	return [
+		[A / det, -(b * i - c * h) / det, (b * f - c * e) / det],
+		[B / det, (a * i - c * g) / det, -(a * f - c * d) / det],
+		[C / det, -(a * h - b * g) / det, (a * e - b * d) / det],
+	];
+}
+const mul3 = (m, n) => m.map((row) => [0, 1, 2].map((j) => row[0] * n[0][j] + row[1] * n[1][j] + row[2] * n[2][j]));
+
+/**
+ * Ma trận cảm biến <- XYZ (3x3, theo thứ tự kênh R,G,B của LibRaw) lấy từ metadata(true).color_data.
+ * Ưu tiên cam_xyz (ma trận Adobe của từng đời máy); DNG thường để trống -> suy ra từ rgb_cam + pre_mul.
+ */
+export function cameraFromXyz(cd) {
+	if (!cd) return null;
+	const cx = cd.cam_xyz;
+	if (Array.isArray(cx) && cx.length >= 3 && cx.slice(0, 3).some((r) => r && r.some((v) => Math.abs(v) > 1e-6))) {
+		return cx.slice(0, 3).map((r) => [r[0], r[1], r[2]]);
+	}
+	const rc = cd.rgb_cam, pm = cd.pre_mul;
+	if (!Array.isArray(rc) || rc.length < 3 || !Array.isArray(pm) || !(pm[0] > 0 && pm[1] > 0 && pm[2] > 0)) return null;
+	const camRgbNorm = inv3(rc.slice(0, 3).map((r) => [r[0], r[1], r[2]]));
+	if (!camRgbNorm) return null;
+	const camRgb = camRgbNorm.map((row, i) => row.map((v) => v / pm[i]));
+	return mul3(camRgb, XYZ_TO_SRGB);
+}
+
+// Quỹ tích Planck trong không gian uv (CIE 1960), xấp xỉ Krystek 1985 (1000..15000K).
+function planckUv(T) {
+	const u = (0.860117757 + 1.54118254e-4 * T + 1.28641212e-7 * T * T) / (1 + 8.42420235e-4 * T + 7.08145163e-7 * T * T);
+	const v = (0.317398726 + 4.22806245e-5 * T + 4.20481691e-8 * T * T) / (1 - 2.89741816e-5 * T + 1.61456053e-7 * T * T);
+	return [u, v];
+}
+
+/** Điểm trắng XYZ (Y=1) cho nhiệt độ màu T (K) và tint (đơn vị kiểu Adobe: +tint = hồng/magenta). */
+export function whiteXyz(temp, tint = 0) {
+	const T = Math.max(1500, Math.min(15000, +temp || 5500));
+	let [u, v] = planckUv(T);
+	// pháp tuyến của quỹ tích (hướng xanh lá <-> hồng); Adobe DNG SDK: tint = Δ(uv) * -3000
+	const [u1, v1] = planckUv(T - 10), [u2, v2] = planckUv(T + 10);
+	let du = u2 - u1, dv = v2 - v1;
+	const len = Math.hypot(du, dv) || 1;
+	du /= len; dv /= len;
+	// (dv, -du) trỏ lên trên quỹ tích (phía xanh lá). Tint dương = ảnh hồng hơn, tức coi nguồn sáng
+	// là xanh lá hơn rồi trung hoà nó -> dịch điểm trắng về phía xanh lá. Thang 3000 như Adobe DNG SDK.
+	const off = (+tint || 0) / 3000;
+	u += dv * off; v += -du * off;
+	const den = 2 * u - 8 * v + 4;
+	const x = 3 * u / den, y = 2 * v / den;
+	return [x / y, 1, (1 - x - y) / y];
+}
+
+/** Hệ số nhân [r, g, b, g2] (g = 1) để điểm trắng ở temp/tint thành trung tính. null nếu không tính được. */
+export function wbMultipliers(colorData, temp, tint = 0) {
+	const M = cameraFromXyz(colorData);
+	if (!M) return null;
+	const W = whiteXyz(temp, tint);
+	const cam = M.map((r) => r[0] * W[0] + r[1] * W[1] + r[2] * W[2]);
+	if (!(cam[0] > 0 && cam[1] > 0 && cam[2] > 0)) return null;
+	const g = 1 / cam[1];
+	return [(1 / cam[0]) / g, 1, (1 / cam[2]) / g, 1];
+}
+
+/** Ước lượng nhiệt độ màu / tint "as shot" từ cam_mul của máy (để làm giá trị mặc định cho thanh trượt). */
+export function estimateTempTint(colorData) {
+	const cm = colorData && colorData.cam_mul;
+	if (!Array.isArray(cm) || !(cm[0] > 0 && cm[1] > 0 && cm[2] > 0) || !cameraFromXyz(colorData)) return null;
+	const tr = Math.log(cm[0] / cm[1]), tb = Math.log(cm[2] / cm[1]);
+	const err = (T, t) => {
+		const m = wbMultipliers(colorData, T, t);
+		if (!m) return Infinity;
+		const a = Math.log(m[0]) - tr, b = Math.log(m[2]) - tb;
+		return a * a + b * b;
+	};
+	let best = { T: 5500, t: 0, e: Infinity };
+	for (let mired = 50; mired <= 500; mired += 10) {
+		for (let t = -150; t <= 150; t += 10) {
+			const e = err(1e6 / mired, t);
+			if (e < best.e) best = { T: 1e6 / mired, t, e };
+		}
+	}
+	// tinh chỉnh quanh điểm tốt nhất
+	let stepM = 5, stepT = 5;
+	for (let k = 0; k < 40; k++) {
+		let improved = false;
+		const m0 = 1e6 / best.T;
+		for (const [dm, dt] of [[stepM, 0], [-stepM, 0], [0, stepT], [0, -stepT]]) {
+			const T = 1e6 / Math.max(20, m0 + dm), t = best.t + dt;
+			const e = err(T, t);
+			if (e < best.e) { best = { T, t, e }; improved = true; }
+		}
+		if (!improved) { stepM /= 2; stepT /= 2; if (stepM < 0.05) break; }
+	}
+	return { temp: Math.round(best.T), tint: Math.round(best.t), error: best.e };
+}
+
 function pickMeta(m) {
 	if (!m) return null;
 	return {
@@ -158,7 +324,53 @@ function pickMeta(m) {
 	};
 }
 
-async function decodeWithLibRaw(buffer, maxPixels, progress) {
+// Đường cong tông (LibRaw gamm[0] = 1/power, gamm[1] = toe slope; phải đủ 6 phần tử, 4 phần tử sau LibRaw tự tính).
+const GAMMA_CURVES = {
+	default: null,                       // mặc định LibRaw = BT.709 (0.45, 4.5) — giống hệt đường 8-bit cũ
+	bt709: [0.45, 4.5, 0, 0, 0, 0],
+	srgb: [1 / 2.4, 12.92, 0, 0, 0, 0],  // đường cong sRGB chuẩn
+	linear: [1, 1, 0, 0, 0, 0],          // tuyến tính (nên kèm noAutoBright nếu cần đo sáng chính xác)
+};
+
+/**
+ * Tuỳ chọn người dùng -> settings LibRaw. colorData (metadata(true).color_data) chỉ cần khi wb = {temp, tint}.
+ * Trả về { settings, wbApplied } — wbApplied mô tả cân bằng trắng thực sự dùng (để báo lại cho UI).
+ */
+export function buildSettings(opts = {}, colorData = null) {
+	const s = { ...LIBRAW_SETTINGS };
+	if (opts.bits === 16) s.outputBps = 16;
+	if (opts.highlight != null && isFinite(opts.highlight)) s.highlight = Math.max(0, Math.min(9, Math.round(+opts.highlight)));
+	const g = GAMMA_CURVES[opts.gamma] || null;
+	if (g) s.gamm = g.slice();
+	if (opts.noAutoBright != null) s.noAutoBright = !!opts.noAutoBright;
+	let wbApplied = { mode: 'camera' };
+	const wb = opts.wb;
+	if (wb === 'auto') {
+		s.useCameraWb = false; s.useAutoWb = true;
+		wbApplied = { mode: 'auto' };
+	} else if (Array.isArray(wb) && wb.length >= 3 && wb.slice(0, 3).every((v) => v > 0 && isFinite(v))) {
+		// LibRaw dùng userMul CHỈ khi tắt useCameraWb (nếu không cam_mul sẽ ghi đè).
+		const mul = [+wb[0], +wb[1], +wb[2], wb[3] > 0 ? +wb[3] : +wb[1]];
+		s.useCameraWb = false; s.useAutoWb = false; s.userMul = mul;
+		wbApplied = { mode: 'multipliers', multipliers: mul };
+	} else if (wb && typeof wb === 'object' && (wb.temp != null || wb.tint != null)) {
+		const temp = wb.temp != null ? +wb.temp : 5500, tint = wb.tint != null ? +wb.tint : 0;
+		const mul = colorData ? wbMultipliers(colorData, temp, tint) : null;
+		if (mul) {
+			s.useCameraWb = false; s.useAutoWb = false; s.userMul = mul;
+			wbApplied = { mode: 'temp', temp, tint, multipliers: mul };
+		} else {
+			wbApplied = { mode: 'camera', fallback: 'Không tính được hệ số từ nhiệt độ màu cho máy này' };
+		}
+	}
+	return { settings: s, wbApplied };
+}
+
+/**
+ * Giải mã RAW. opts: { bits: 8|16, wb, highlight, gamma, halfSize: 'auto'|true|false, noAutoBright }.
+ * Trả về { width, height, data: Uint8ClampedArray RGBA, data16?: Uint16Array RGBA, bits, meta }.
+ */
+export async function decodeWithLibRaw(buffer, maxPixels, progress, opts = {}) {
 	let mod;
 	try {
 		mod = await loadLibRaw();
@@ -169,25 +381,38 @@ async function decodeWithLibRaw(buffer, maxPixels, progress) {
 	}
 	progress(0.15, 'open');
 
+	const bits = opts.bits === 16 ? 16 : 8;
+	const needColor = opts.wb && typeof opts.wb === 'object' && !Array.isArray(opts.wb);
 	let bytes = new Uint8Array(buffer);
 	let lr = new mod.LibRaw();
 	try {
-		lr.open(bytes, { ...LIBRAW_SETTINGS });
-		const meta = lr.metadata(false) || {};
-		const sensorPixels = (meta.width || 0) * (meta.height || 0);
+		// Lần mở đầu với tuỳ chọn không cần metadata (đa số trường hợp không phải mở lại).
+		let { settings, wbApplied } = buildSettings({ ...opts, wb: needColor ? undefined : opts.wb });
+		lr.open(bytes, { ...settings });
+		const metaFull = lr.metadata(true) || {};
+		const sensorPixels = (metaFull.width || 0) * (metaFull.height || 0);
 		if (!sensorPixels) throw new Error('LibRaw không nhận ra file RAW này');
+		const colorData = metaFull.color_data || null;
+		let asShot = null;
+		try { asShot = estimateTempTint(colorData); } catch { /* ignore */ }
+
+		let reopenNeeded = false;
+		if (needColor) {
+			({ settings, wbApplied } = buildSettings(opts, colorData));
+			reopenNeeded = !!settings.userMul;
+		}
 
 		// Cảm biến lớn -> dùng half_size (mỗi ô 2x2 thành 1 điểm ảnh): nhanh và tốn ít RAM hơn nhiều.
-		// Cảm biến tới ~33MP (24/26/33MP) giải mã đầy đủ rồi thu về 16.7MP để giữ chi tiết;
+		// Cảm biến tới ~33MP (24/26/33MP) giải mã đầy đủ rồi thu về maxPixels để giữ chi tiết;
 		// nếu thiếu bộ nhớ thì thử lại bằng half_size.
-		let half = sensorPixels > maxPixels * 2;
-		const reopenHalf = () => {
+		let half = opts.halfSize === true ? true : opts.halfSize === false ? false : sensorPixels > maxPixels * 2;
+		const reopen = (h) => {
 			try { lr.delete && lr.delete(); } catch { /* ignore */ }
 			lr = new mod.LibRaw();
-			lr.open(bytes, { ...LIBRAW_SETTINGS, halfSize: true });
-			half = true;
+			lr.open(bytes, { ...settings, halfSize: h });
+			half = h;
 		};
-		if (half) reopenHalf();
+		if (half || reopenNeeded) reopen(half);
 		progress(0.3, 'process');
 
 		let img;
@@ -195,16 +420,27 @@ async function decodeWithLibRaw(buffer, maxPixels, progress) {
 			img = lr.imageData();
 		} catch (e) {
 			if (half) throw e;
-			reopenHalf();
+			reopen(true);
 			img = lr.imageData();
 		}
 		bytes = null;
 		if (!img || !img.data || !img.width || !img.height) throw new Error('LibRaw không trả về dữ liệu ảnh');
-		if (img.bits && img.bits !== 8) throw new Error('Độ sâu màu không mong đợi: ' + img.bits);
+		const gotBits = img.bits || (img.data instanceof Uint16Array ? 16 : 8);
+		if (gotBits !== bits) throw new Error('Độ sâu màu không mong đợi: ' + gotBits);
 		progress(0.85, 'convert');
 
+		const meta = {
+			...pickMeta(metaFull), halfSize: half, bits, wb: wbApplied, asShot,
+			camMul: colorData && Array.isArray(colorData.cam_mul) ? colorData.cam_mul.slice(0, 4) : null,
+			highlight: settings.highlight, gamma: opts.gamma || 'default',
+		};
+		if (bits === 16) {
+			const src = img.data instanceof Uint16Array ? img.data : new Uint16Array(img.data.buffer, img.data.byteOffset, img.data.byteLength >> 1);
+			const out = toRGBA16(src, img.width, img.height, img.colors || 3, maxPixels);
+			return { ...out, bits, meta };
+		}
 		const out = toRGBA(img.data, img.width, img.height, img.colors || 3, maxPixels);
-		return { ...out, meta: { ...pickMeta(meta), halfSize: half } };
+		return { ...out, bits, meta };
 	} finally {
 		try { lr.delete && lr.delete(); } catch { /* ignore */ }
 	}
@@ -367,8 +603,12 @@ if (inWorker) {
 		if (msg.cmd === 'decode') {
 			const progress = (value, stage) => self.postMessage({ type: 'progress', value, stage });
 			try {
-				const r = await decodeWithLibRaw(msg.buffer, msg.maxPixels || DEFAULT_MAX_PIXELS, progress);
-				self.postMessage({ type: 'result', width: r.width, height: r.height, data: r.data.buffer, meta: r.meta }, [r.data.buffer]);
+				const opts = { bits: msg.bits, wb: msg.wb, highlight: msg.highlight, gamma: msg.gamma, halfSize: msg.halfSize, noAutoBright: msg.noAutoBright };
+				const r = await decodeWithLibRaw(msg.buffer, msg.maxPixels || DEFAULT_MAX_PIXELS, progress, opts);
+				const out = { type: 'result', width: r.width, height: r.height, data: r.data.buffer, bits: r.bits, meta: r.meta };
+				const transfer = [r.data.buffer];
+				if (r.data16) { out.data16 = r.data16.buffer; transfer.push(r.data16.buffer); }
+				self.postMessage(out, transfer);
 			} catch (e) {
 				self.postMessage({ type: 'error', phase: e && e.phase === 'init' ? 'init' : 'decode', message: errMessage(e) });
 			}

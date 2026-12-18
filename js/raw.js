@@ -10,6 +10,24 @@
 //   3. JPEG xem trước nhúng trong file RAW (source: 'embedded-jpeg')
 //
 // onProgress(fraction, stage): fraction 0..1, stage là chuỗi ngắn tiếng Việt.
+//
+// Tuỳ chọn nâng cao (chỉ engine (1) dùng; engine (2)/(3) luôn trả 8-bit, bits: 8):
+//   decodeRaw(file, {
+//     onProgress,
+//     bits: 16,                 // thêm data16: Uint16Array RGBA (alpha 65535), CÙNG đường cong tông với `data`
+//                               // (mặc định LibRaw ~ BT.709 gamma 0.45/4.5, như bản 8-bit cũ — không phải tuyến tính)
+//     wb: 'camera'              // mặc định: cân bằng trắng của máy
+//       | 'auto'                // LibRaw tự cân (trung bình xám toàn ảnh)
+//       | [r, g, b, g2]         // hệ số nhân kênh cảm biến (g = 1)
+//       | { temp, tint },       // Kelvin + tint (+ = hồng), quy đổi qua ma trận màu cam_xyz của đời máy
+//     highlight: 0..9,          // 0 clip (mặc định), 1 unclip, 2 blend, 3..9 rebuild (chậm hơn)
+//     gamma: 'default' | 'srgb' | 'linear',
+//     maxPixels,                // mặc định 16.7MP (8-bit) / 12MP (16-bit) — xem chú thích MAX_PIXELS_16
+//     halfSize: 'auto' | true | false,
+//   })
+//   -> { width, height, data, data16?, bits, source, meta }
+//   meta.wb = cân bằng trắng đã áp dụng; meta.asShot = {temp, tint} ước lượng từ WB của máy (cho thanh trượt);
+//   meta.camMul = hệ số WB máy ghi trong file.
 
 export const RAW_EXTENSIONS = [
 	'raf',                      // Fujifilm
@@ -27,6 +45,9 @@ export const RAW_EXTENSIONS = [
 ];
 
 const MAX_PIXELS = 16_700_000;   // giới hạn canvas của iOS Safari
+// 16-bit: mỗi điểm ảnh tốn 8B (data16) + 4B (data) = 12B ở JS, chưa kể heap wasm (~ cảm biến x 14B khi
+// giải mã đầy đủ). 12MP -> ~144MB phía JS; 16.7MP sẽ là ~200MB, dễ bị iOS giết tab nên mặc định thấp hơn.
+const MAX_PIXELS_16 = 12_000_000;
 const DECODE_TIMEOUT_MS = 120_000;
 const PREVIEW_TIMEOUT_MS = 30_000;
 
@@ -52,14 +73,29 @@ export function isRawFile(file) {
 // Mỗi lần chỉ giải mã một file để không nhân đôi bộ nhớ wasm trên iPhone.
 let queue = Promise.resolve();
 
-export function decodeRaw(file, { onProgress } = {}) {
-	const run = () => decodeRawNow(file, onProgress);
+export function decodeRaw(file, options = {}) {
+	const { onProgress, ...opts } = options || {};
+	const run = () => decodeRawNow(file, onProgress, opts);
 	const p = queue.then(run, run);
 	queue = p.then(() => {}, () => {});
 	return p;
 }
 
-async function decodeRawNow(file, onProgress) {
+function normalizeOptions(o = {}) {
+	const bits = o.bits === 16 ? 16 : 8;
+	const out = { bits, maxPixels: Math.max(1e5, Math.min(MAX_PIXELS, +o.maxPixels || (bits === 16 ? MAX_PIXELS_16 : MAX_PIXELS))) };
+	if (o.wb === 'auto' || o.wb === 'camera') out.wb = o.wb;
+	else if (Array.isArray(o.wb)) out.wb = o.wb.map(Number);
+	else if (o.wb && typeof o.wb === 'object') out.wb = { temp: o.wb.temp != null ? +o.wb.temp : undefined, tint: o.wb.tint != null ? +o.wb.tint : undefined };
+	if (o.highlight != null) out.highlight = +o.highlight;
+	if (o.gamma) out.gamma = String(o.gamma);
+	if (o.halfSize === true || o.halfSize === false) out.halfSize = o.halfSize;
+	if (o.noAutoBright != null) out.noAutoBright = !!o.noAutoBright;
+	return out;
+}
+
+async function decodeRawNow(file, onProgress, rawOpts = {}) {
+	const opts = normalizeOptions(rawOpts);
 	const progress = (value, stage) => {
 		if (typeof onProgress !== 'function') return;
 		try { onProgress(Math.max(0, Math.min(1, value)), STAGE_LABELS[stage] || stage || ''); } catch { /* ignore */ }
@@ -77,9 +113,11 @@ async function decodeRawNow(file, onProgress) {
 	try {
 		const buffer = await readBuffer();
 		progress(0.08, 'init');
-		const r = await runLibRawWorker(buffer, progress);
+		const r = await runLibRawWorker(buffer, progress, opts);
 		progress(1, 'done');
-		return { width: r.width, height: r.height, data: r.data, source: 'raw', meta: r.meta || null };
+		const res = { width: r.width, height: r.height, data: r.data, bits: r.data16 ? 16 : 8, source: 'raw', meta: r.meta || null };
+		if (r.data16) res.data16 = r.data16;
+		return res;
 	} catch (e) {
 		if (e && e.message === ERR_READ) throw e;
 		rawError = e;
@@ -91,7 +129,7 @@ async function decodeRawNow(file, onProgress) {
 			progress(0.08, 'init');
 			const r = await runLegacyWorker(readBuffer, progress);
 			progress(1, 'done');
-			return { width: r.width, height: r.height, data: r.data, source: 'raw', meta: r.meta || null };
+			return { width: r.width, height: r.height, data: r.data, bits: 8, source: 'raw', meta: r.meta || null };
 		} catch (e) {
 			if (e && e.message === ERR_READ) throw e;
 			rawError = e;
@@ -103,7 +141,7 @@ async function decodeRawNow(file, onProgress) {
 		progress(0.6, 'preview');
 		const r = await decodeEmbeddedJpeg(await readBuffer());
 		progress(1, 'done');
-		return { width: r.width, height: r.height, data: r.data, source: 'embedded-jpeg', meta: null };
+		return { width: r.width, height: r.height, data: r.data, bits: 8, source: 'embedded-jpeg', meta: null };
 	} catch (e) {
 		if (e && e.message === ERR_READ) throw e;
 		const err = new Error(ERR_UNSUPPORTED);
@@ -170,13 +208,16 @@ function callRawWorker(message, transfer, { timeout, onProgress, finalType }) {
 	});
 }
 
-async function runLibRawWorker(buffer, progress) {
+async function runLibRawWorker(buffer, progress, opts = {}) {
+	const { maxPixels = MAX_PIXELS, ...rest } = opts;
 	const m = await callRawWorker(
-		{ cmd: 'decode', buffer, maxPixels: MAX_PIXELS },
+		{ cmd: 'decode', buffer, maxPixels, ...rest },
 		[buffer],
 		{ timeout: DECODE_TIMEOUT_MS, finalType: 'result', onProgress: progress },
 	);
-	return { width: m.width, height: m.height, data: new Uint8ClampedArray(m.data), meta: m.meta };
+	const out = { width: m.width, height: m.height, data: new Uint8ClampedArray(m.data), meta: m.meta };
+	if (m.data16) out.data16 = new Uint16Array(m.data16);
+	return out;
 }
 
 // --- Engine dự phòng: worker gốc của libraw-wasm 1.1.0 (giao thức {fn,args} -> {out}|{error}) ---
