@@ -7,6 +7,7 @@ import { DECOR_GROUPS, DECORS, decorGeom, drawDecorUnder, drawDecorOver, applyCl
 import { LIGHTS, drawLight, lightThumb } from './light.js';
 import { RetouchTool, applyOp, applyOps, transformOps } from './retouch.js';
 import { BG_FILLS, applyBg, paintFill } from './segment.js';
+import { MAKEUP_PARTS, MAKEUP_LOOKS, makeupOn, applyMakeup } from './makeup.js';
 
 const MAX_PIXELS = 16_000_000;
 const PREVIEW_MAX = 1800;
@@ -97,6 +98,7 @@ const newState = () => ({
   light: { id: null, amt: 0.7, x: 0.75, y: 0.25 },
   face: null,
   bg: null, // { mode:'blur'|'fill', amt, fill }
+  makeup: null,
 });
 let state = newState();
 const ui = {
@@ -109,6 +111,7 @@ const ui = {
   beautyBrush: { heal: { size: 0.02 }, smooth: { size: 0.05, strength: 0.6 } },
   blurMode: 'bokeh',
   faceKey: 'slim',
+  mkPart: 'lip',
   lastSub: {},
   blurBrush: { mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 }, maskAdd: { size: 0.03 }, maskErase: { size: 0.03 } },
   eraseBrush: { size: 0.04 },
@@ -732,7 +735,7 @@ function rebake() {
   if (state.retouch.length) applyOps(b, state.retouch);
   const old = base;
   base = b;
-  if (faceOn() && !faceReady()) setTimeout(() => ensureFaces().then((ok) => ok && faceOn() && applyFaceFull()), 0);
+  if (needFaces() && !faceReady()) setTimeout(() => ensureFaces().then((ok) => ok && needFaces() && applyFaceFull()), 0);
   if (bgOn() && !bgReady()) setTimeout(() => ensureMask().then((ok) => ok && bgOn() && applyFaceFull()), 0);
   setWork(layers(b));
   if (old && old !== original && old !== base && old !== work) freeCanvas(old);
@@ -767,6 +770,7 @@ let cutSrc = null; // ảnh trước khi thay nền (dùng khi xuất PNG nền 
 function layers(b) {
   let w = b;
   if (faceOn() && faceReady()) w = applyFace(b, faceInfo.faces, state.face);
+  if (makeupOn(state.makeup) && faceReady()) { const m = applyMakeup(w, faceInfo.faces, state.makeup); if (w !== b) freeCanvas(w); w = m; }
   if (cutSrc && cutSrc !== base && cutSrc !== work) freeCanvas(cutSrc);
   cutSrc = null;
   if (bgOn() && bgReady()) {
@@ -853,6 +857,7 @@ async function setBg(bg) {
 let faceInfo = { key: null, faces: null }, facePending = null, previewBase = null;
 const faceKey = () => (original ? original.width + 'x' + original.height : '') + JSON.stringify(state.geom);
 const faceOn = () => !!(state.face && !isNeutral(state.face));
+const needFaces = () => faceOn() || makeupOn(state.makeup);
 const faceReady = () => faceInfo.key === faceKey() && !!faceInfo.faces;
 function ensureFaces() {
   if (!hasImage) return Promise.resolve(false);
@@ -891,6 +896,7 @@ function previewFace() {
       const x = previewBase.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(base, 0, 0, preview.width, preview.height);
     }
     let out = faceOn() && faceReady() ? applyFace(previewBase, F.scaleFaces(faceInfo.faces, k), state.face) : previewBase;
+    if (makeupOn(state.makeup) && faceReady()) { const m = applyMakeup(out, F.scaleFaces(faceInfo.faces, k), state.makeup); if (out !== previewBase) freeCanvas(out); out = m; }
     if (bgOn() && bgReady()) { const o2 = applyBg(out, curMask(), state.bg); if (out !== previewBase) freeCanvas(out); out = o2; }
     preview.getContext('2d').drawImage(out, 0, 0);
     if (out !== previewBase) freeCanvas(out);
@@ -960,13 +966,14 @@ function commit() {
 let commitTimer;
 function commitSoon() { clearTimeout(commitTimer); commitTimer = setTimeout(commit, 350); }
 function restore(snap) {
-  const prevGeom = JSON.stringify([state.geom, state.retouch, state.face, state.bg]);
+  const prevGeom = JSON.stringify([state.geom, state.retouch, state.face, state.bg, state.makeup]);
   const d = JSON.parse(snap);
   state = d.s;
   if (!state.retouch) state.retouch = [];
   if (state.face === undefined) state.face = null;
   if (state.bg === undefined) state.bg = null;
-  if (JSON.stringify([state.geom, state.retouch, state.face, state.bg]) !== prevGeom) { previewBase = null; rebake(); }
+  if (state.makeup === undefined) state.makeup = null;
+  if (JSON.stringify([state.geom, state.retouch, state.face, state.bg, state.makeup]) !== prevGeom) { previewBase = null; rebake(); }
   overlay.setState(d.o);
   overlay.setImageSize(work.width, work.height);
   if (!state.light) state.light = { id: null, amt: 0.7, x: 0.75, y: 0.25 };
@@ -1438,16 +1445,43 @@ const panels = {
     ai.addEventListener('click', autoBeauty);
     p.append(ai, gap());
     const seg = el('<div class="seg"></div>');
-    for (const [k, name] of [['face', 'Khuôn mặt'], ['heal', 'Xoá mụn'], ['smooth', 'Làm mịn da']]) {
+    seg.classList.add('seg4');
+    for (const [k, name] of [['face', 'Khuôn mặt'], ['makeup', 'Trang điểm'], ['heal', 'Xoá mụn'], ['smooth', 'Làm mịn da']]) {
       const b = el(`<button class="${m === k ? 'on' : ''}">${name}</button>`);
       b.addEventListener('click', () => {
         ui.beautyMode = k;
-        if (k === 'face') retouch.setMode('off'); else { retouch.setMode(k); retouch.setBrush({ mode: k, ...ui.beautyBrush[k] }); }
+        syncBrushTool();
         renderPanel();
       });
       seg.append(b);
     }
     p.append(seg, gap());
+    if (m === 'makeup') {
+      const mk = state.makeup || {};
+      const looks = el('<div class="scroll"></div>');
+      const none = el(`<button class="chip${makeupOn(mk) ? '' : ' on'}">Không</button>`);
+      none.addEventListener('click', () => { state.makeup = null; applyFaceFull(); commit(); renderPanel(); });
+      looks.append(none);
+      for (const L of MAKEUP_LOOKS) {
+        const b = el(`<button class="chip">✨ ${esc(L.name)}</button>`);
+        b.addEventListener('click', async () => { if (!(await ensureFaces())) return; state.makeup = { ...L.mk }; applyFaceFull(); commit(); renderPanel(); });
+        looks.append(b);
+      }
+      p.append(looks, gap());
+      const part = MAKEUP_PARTS.find((q) => q.key === ui.mkPart) || MAKEUP_PARTS[0];
+      p.append(chips(MAKEUP_PARTS.map((q) => [q.label + (mk[q.key] ? ` ${mk[q.key]}` : ''), q.key]), (q) => q[1] === part.key, (q) => { ui.mkPart = q[1]; renderPanel(); }));
+      const ensureMk = () => { if (!state.makeup) state.makeup = Object.fromEntries(MAKEUP_PARTS.flatMap((q) => [[q.key, 0], [q.color, q.colors[0]]])); return state.makeup; };
+      p.append(slider({
+        label: part.label, min: 0, max: 100, value: Math.round(mk[part.key] || 0),
+        onInput: (v) => { ensureMk()[part.key] = v; if (faceReady()) previewFace(); else ensureFaces().then((ok) => ok && previewFace()); },
+        onChange: () => { ensureFaces().then((ok) => { if (ok) { applyFaceFull(); commit(); renderPanel(); } }); },
+      }));
+      p.append(swatches(part.colors, mk[part.color] || part.colors[0], (c) => {
+        const o = ensureMk(); o[part.color] = c; if (!o[part.key]) o[part.key] = 50;
+        ensureFaces().then((ok) => { if (ok) { applyFaceFull(); commit(); renderPanel(); } });
+      }));
+      return;
+    }
     if (m === 'face') {
       // gọn: một thanh trượt + hàng chọn thông số (như Chỉnh màu), để ảnh luôn thấy rõ
       const f = state.face || {};
@@ -1733,7 +1767,7 @@ function syncBrushTool() {
   if (!retouch) return;
   const t = ui.tab;
   let bm = 'off', br = null;
-  if (t === 'beauty' && ui.beautyMode !== 'face') { bm = ui.beautyMode; br = ui.beautyBrush[bm]; }
+  if (t === 'beauty' && (ui.beautyMode === 'heal' || ui.beautyMode === 'smooth')) { bm = ui.beautyMode; br = ui.beautyBrush[bm]; }
   else if (t === 'blur' && (ui.blurMode === 'mosaic' || ui.blurMode === 'blur')) { bm = ui.blurMode; br = ui.blurBrush[bm]; }
   else if (t === 'blur' && ui.maskBrush && bgOn()) { bm = ui.maskBrush; br = ui.blurBrush[bm]; }
   else if (t === 'erase') { bm = 'remove'; br = ui.eraseBrush; }
