@@ -594,6 +594,8 @@ async function openFile(file) {
   await nextFrame();
   try {
     const infoP = infoFromFile(file);
+    ui.fileDate = null;
+    if (file.lastModified) { const d = new Date(file.lastModified), z = (n) => String(n).padStart(2, '0'); ui.fileDate = `${d.getFullYear()}.${z(d.getMonth() + 1)}.${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`; }
     const { isRawFile, decodeRaw } = await import('./raw.js');
     let canvas;
     if (isRawFile(file)) {
@@ -627,7 +629,10 @@ function startWith(canvas, info) {
   original = canvas;
   hasImage = true;
   state = newState();
+  ui.exifFound = !!(info && (info.camera || info.shot || info.date));
   if (info) Object.assign(state.frame.info, info);
+  if (!state.frame.info.camera && /iPhone/.test(navigator.userAgent)) state.frame.info.camera = 'iPhone';
+  if (!state.frame.info.date && ui.fileDate) state.frame.info.date = ui.fileDate;
   overlay.setState(null);
   dom.empty.hidden = true; dom.frame.hidden = false; dom.panel.hidden = false; dom.tabs.hidden = false;
   if (ui.tab === 'crop') closeCrop(), ui.tab = 'looks';
@@ -959,7 +964,9 @@ const panels = {
       opts.append(so);
       p.append(opts, gap());
       p.append(swatches(FRAME_COLORS, fr.color, (c) => { fr.color = c; layout(); commit(); renderPanel(); }));
-      p.append(el('<div class="note">Thông tin lấy tự động từ EXIF của ảnh; chạm vào từng mục để sửa. Ảnh chọn từ thư viện Ảnh có thể đã bị iOS bỏ vị trí.</div>'));
+      p.append(el(ui.exifFound
+        ? '<div class="note">Thông tin lấy tự động từ EXIF của ảnh; chạm vào từng mục để sửa. Ảnh chọn từ thư viện Ảnh có thể đã bị iOS bỏ vị trí.</div>'
+        : '<div class="note" style="color:var(--accent)">Ảnh này không có thông tin máy chụp (có thể iOS đã xoá khi chọn từ thư viện Ảnh). Gõ tay vào từng mục ở trên, hoặc mở ảnh qua app Tệp để giữ đủ thông tin.</div>'));
       return;
     }
     p.append(slider({ label: 'Độ dày', min: 0, max: 100, value: Math.round(fr.size / 0.12 * 100), onInput: (v) => { fr.size = v / 100 * 0.12; layout(); } }));
