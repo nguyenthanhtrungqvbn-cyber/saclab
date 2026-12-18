@@ -187,6 +187,75 @@ function syncLook() {
   engine.setLut(lut.data, lut.n);
 }
 
+/* ---------- Công thức màu: lưu, sao chép, dán, áp hàng loạt ---------- */
+const RECIPE_KEYS = ['params', 'lookId', 'lookAmt', 'curves', 'hsl', 'light'];
+const recipeOf = (st) => JSON.parse(JSON.stringify(Object.fromEntries(RECIPE_KEYS.map((k) => [k, st[k]]))));
+const lsGet = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
+const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { toast('Bộ nhớ trình duyệt đầy, không lưu được.', 3500); return false; } };
+function applyRecipe(r) {
+  if (!r) return;
+  const base0 = newState();
+  for (const k of RECIPE_KEYS) state[k] = r[k] !== undefined ? JSON.parse(JSON.stringify(r[k])) : base0[k];
+  state.params = { ...DEFAULT_PARAMS, ...state.params };
+  if (state.lookId && !findLook(state.lookId)) state.lookId = null;
+  syncLook(); syncCurves(); syncLight(); render(); commit(); renderPanel();
+}
+function savePreset() {
+  const name = prompt('Tên công thức:', 'Công thức ' + (lsGet('mmlab-presets', []).length + 1));
+  if (name == null) return;
+  const list = lsGet('mmlab-presets', []);
+  list.unshift({ id: 'p' + Date.now().toString(36), name: name.trim().slice(0, 30) || 'Công thức', r: recipeOf(state) });
+  if (lsSet('mmlab-presets', list)) { toast('Đã lưu công thức.'); renderPanel(); }
+}
+function copyRecipe() { if (lsSet('mmlab-clip', recipeOf(state))) toast('Đã sao chép công thức màu. Mở ảnh khác rồi bấm Dán.', 3000); }
+function pasteRecipe() { const r = lsGet('mmlab-clip', null); if (!r) { toast('Chưa sao chép công thức nào.'); return; } applyRecipe(r); toast('Đã dán công thức màu.'); }
+// Áp công thức hiện tại cho nhiều ảnh, xuất JPEG
+function batchApply() {
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.multiple = true; inp.accept = 'image/*,.dng,.raf,.cr2,.cr3,.nef,.arw,.orf,.rw2,.pef,.srw';
+  inp.addEventListener('change', async () => {
+    const files = [...inp.files].slice(0, 30);
+    if (!files.length) return;
+    const out = [];
+    try {
+      for (let i = 0; i < files.length; i++) {
+        busy(`Đang áp màu ${i + 1}/${files.length}…`);
+        await nextFrame();
+        try {
+          const c = await decodeToCanvas(files[i]);
+          const k = Math.min(1, engine.maxTextureSize / Math.max(c.width, c.height));
+          const w = Math.round(c.width * k), h = Math.round(c.height * k);
+          engine.setSource(c, w, h); engine.setSize(w, h);
+          if (state.light && state.light.id) lightTo(makeCanvas(w, h));
+          engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, fxAmt: state.light && state.light.id ? state.light.amt : 0 });
+          const o = makeCanvas(w, h); o.getContext('2d').drawImage(engine.canvas, 0, 0);
+          let blob = await new Promise((res) => o.toBlob(res, 'image/jpeg', 0.92));
+          if (blob && window.__keepExif) blob = await window.__keepExif(files[i], blob, w, h);
+          freeCanvas(o); freeCanvas(c);
+          if (blob) out.push(new File([blob], files[i].name.replace(/\.[^.]+$/, '') + '-mmlab.jpg', { type: 'image/jpeg' }));
+        } catch (e) { console.warn(e); }
+      }
+    } finally { if (hasImage) { useSource(); renderNow(); } busy(null); }
+    if (!out.length) { toast('Không xử lý được ảnh nào.'); return; }
+    const c = dom.sheetCard; c.textContent = '';
+    c.append(el('<h2>Đã áp màu xong</h2>'), el(`<p>${out.length}/${files.length} ảnh</p>`));
+    const can = !!(navigator.canShare && navigator.canShare({ files: out }));
+    if (can) {
+      const sh = el('<button class="big">Lưu tất cả vào Ảnh</button>');
+      sh.addEventListener('click', async () => { try { await navigator.share({ files: out }); } catch (e) { if (e.name !== 'AbortError') toast('Không mở được bảng chia sẻ.', 3000); } });
+      c.append(sh);
+    } else {
+      const dl = el('<button class="big">Tải tất cả</button>');
+      dl.addEventListener('click', () => { for (const f of out) { const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 4000); } });
+      c.append(dl);
+    }
+    const done = el('<button class="big alt">Xong</button>'); done.addEventListener('click', closeSheet);
+    c.append(done);
+    dom.sheet.hidden = false;
+  });
+  inp.click();
+}
+
 /* ---------- Dựng hình ---------- */
 let rafId = 0;
 function renderNow() {
@@ -890,6 +959,14 @@ async function openFile(file) {
     const infoP = infoFromFile(file);
     ui.fileDate = null;
     if (file.lastModified) { const d = new Date(file.lastModified), z = (n) => String(n).padStart(2, '0'); ui.fileDate = `${d.getFullYear()}.${z(d.getMonth() + 1)}.${z(d.getDate())} ${z(d.getHours())}:${z(d.getMinutes())}`; }
+    const canvas = await decodeToCanvas(file);
+    startWith(canvas, await infoP);
+  } catch (e) {
+    console.error(e);
+    toast(e && e.message && e.message !== 'decode' ? e.message : 'Không mở được file này. Hãy thử ảnh JPEG, PNG, HEIC hoặc file RAW khác.', 4500);
+  } finally { busy(null); }
+}
+async function decodeToCanvas(file) {
     const { isRawFile, decodeRaw } = await import('./raw.js');
     let canvas;
     if (isRawFile(file)) {
@@ -912,11 +989,7 @@ async function openFile(file) {
         c.drawImage(im, 0, 0, w, h);
       } finally { URL.revokeObjectURL(url); }
     }
-    startWith(canvas, await infoP);
-  } catch (e) {
-    console.error(e);
-    toast(e && e.message && e.message !== 'decode' ? e.message : 'Không mở được file này. Hãy thử ảnh JPEG, PNG, HEIC hoặc file RAW khác.', 4500);
-  } finally { busy(null); }
+    return canvas;
 }
 async function loadForCollage(files) {
   const out = [];
@@ -1078,8 +1151,33 @@ const gap = () => el('<div class="gap"></div>');
 
 const panels = {
   looks(p) {
-    p.append(chips(LOOK_GROUPS.map((g) => [g.name, g.id]), (g) => g[1] === ui.lookGroup, (g) => { ui.lookGroup = g[1]; renderPanel(); }));
+    p.append(chips([['Công thức của tôi', 'mine'], ...LOOK_GROUPS.map((g) => [g.name, g.id])], (g) => g[1] === ui.lookGroup, (g) => { ui.lookGroup = g[1]; renderPanel(); }));
     p.append(gap());
+    if (ui.lookGroup === 'mine') {
+      const list = el('<div class="scroll"></div>');
+      const add = el(`<button class="look"><span class="none">${I.plus}</span><b>Lưu</b><i>màu hiện tại</i></button>`);
+      add.addEventListener('click', savePreset);
+      list.append(add);
+      const presets = lsGet('mmlab-presets', []);
+      for (const pr of presets) {
+        const lk = pr.r.lookId && findLook(pr.r.lookId);
+        const b = el('<button class="look"></button>');
+        const th = makeCanvas(TH, TH); th.getContext('2d').drawImage(thumbFor(lk ? lk.id : '__none'), 0, 0);
+        b.append(th, el(`<b>${esc(pr.name)}</b>`), el(`<i>${esc(lk ? lk.name : 'Chỉnh tay')}</i>`));
+        b.addEventListener('click', () => { applyRecipe(pr.r); toast(`Đã áp “${pr.name}”.`); });
+        let t = 0;
+        b.addEventListener('pointerdown', () => { t = setTimeout(() => { if (confirm(`Xoá công thức “${pr.name}”?`)) { lsSet('mmlab-presets', lsGet('mmlab-presets', []).filter((x) => x.id !== pr.id)); renderPanel(); } }, 700); });
+        for (const ev of ['pointerup', 'pointercancel', 'pointerleave']) b.addEventListener(ev, () => clearTimeout(t));
+        list.append(b);
+      }
+      p.append(list, gap());
+      const row = el('<div class="row" style="flex-wrap:wrap"></div>');
+      for (const [name, fn] of [['Sao chép công thức', copyRecipe], ['Dán công thức', pasteRecipe], ['Áp cho nhiều ảnh…', batchApply]]) {
+        const b = el(`<button class="chip">${name}</button>`); b.addEventListener('click', fn); row.append(b);
+      }
+      p.append(row, el(`<div class="note">${presets.length ? 'Giữ lâu vào một công thức để xoá. ' : ''}Công thức gồm màu phim, thông số chỉnh, đường cong, HSL, ánh sáng.</div>`));
+      return;
+    }
     const list = el('<div class="scroll"></div>');
     const tile = (id, name, sub, inner, on, fn) => {
       const b = el(`<button class="look${on ? ' on' : ''}"></button>`);
