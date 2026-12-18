@@ -13,6 +13,7 @@ uniform sampler2D u_lut;
 uniform sampler2D u_curve;
 uniform vec2 u_texel;
 uniform float u_original;
+uniform float u_split;
 uniform float u_exposure, u_contrast, u_highlights, u_shadows, u_whites, u_blacks;
 uniform float u_temp, u_tint, u_sat, u_vib, u_fade, u_sharpen, u_grain, u_vignette;
 uniform float u_lutSize, u_lutAmt, u_curveOn, u_hslOn;
@@ -65,7 +66,7 @@ float hash(vec2 p){
 
 void main(){
   vec3 c = texture2D(u_img, v_uv).rgb;
-  if (u_original > 0.5) { gl_FragColor = vec4(c, 1.0); return; }
+  if (u_original > 0.5 || v_uv.x < u_split) { gl_FragColor = vec4(c, 1.0); return; }
 
   // Độ nét (unsharp mask 4 điểm)
   if (u_sharpen != 0.0) {
@@ -198,7 +199,7 @@ export function createEngine(canvas) {
   const U = {};
   const names = ['u_img', 'u_lut', 'u_curve', 'u_texel', 'u_original', 'u_exposure', 'u_contrast', 'u_highlights',
     'u_shadows', 'u_whites', 'u_blacks', 'u_temp', 'u_tint', 'u_sat', 'u_vib', 'u_fade', 'u_sharpen', 'u_grain',
-    'u_vignette', 'u_lutSize', 'u_lutAmt', 'u_curveOn', 'u_hslOn', 'u_grainScale'];
+    'u_vignette', 'u_split', 'u_lutSize', 'u_lutAmt', 'u_curveOn', 'u_hslOn', 'u_grainScale'];
   for (const n of names) U[n] = gl.getUniformLocation(prog, n);
   U.u_hsl = gl.getUniformLocation(prog, 'u_hsl[0]');
 
@@ -266,6 +267,7 @@ export function createEngine(canvas) {
       const k = Math.max(1, Math.max(srcW, srcH) / 1600);
       gl.uniform2f(U.u_texel, k / srcW, k / srcH);
       gl.uniform1f(U.u_original, opts.original ? 1 : 0);
+      gl.uniform1f(U.u_split, opts.split == null ? -1 : opts.split);
       for (const key of Object.keys(DEFAULT_PARAMS)) gl.uniform1f(U['u_' + key], p[key] || 0);
       gl.uniform1f(U.u_lutSize, lutSize);
       gl.uniform1f(U.u_lutAmt, hasLut ? (opts.lutAmt ?? 1) : 0);

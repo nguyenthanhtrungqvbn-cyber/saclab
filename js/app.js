@@ -74,7 +74,7 @@ const newState = () => ({
   params: { ...DEFAULT_PARAMS }, lookId: null, lookAmt: 1,
   curves: { rgb: idCurve(), r: idCurve(), g: idCurve(), b: idCurve() },
   hsl: Array.from({ length: 8 }, () => [0, 0, 0]),
-  frame: { size: 0, color: '#ffffff', square: false },
+  frame: { size: 0, color: '#ffffff', square: false, mode: 'border', shotOn: true, info: { camera: '', lens: '', shot: '', date: '', place: '' } },
   geom: null,
 });
 let state = newState();
@@ -163,15 +163,106 @@ function syncLook() {
 let rafId = 0;
 function renderNow() {
   if (!hasImage) return;
-  engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, original: comparing });
+  engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl, original: comparing, split: ui.split });
+  clipOverlays();
 }
 function render() { if (!rafId) rafId = requestAnimationFrame(() => { rafId = 0; renderNow(); }); }
 
 function frameGeom(w, h) {
-  const b = Math.round(state.frame.size * Math.min(w, h));
+  const fr = state.frame;
+  if (fr.mode === 'info') {
+    const m = Math.min(w, h), L = Math.max(w, h);
+    const b = Math.round(Math.max(fr.size, 0.018) * m);
+    const bar = Math.round(L * 0.085);
+    return { W: w + 2 * b, H: h + 2 * b + bar, x: b, y: b, bar: { y: h + 2 * b, h: bar } };
+  }
+  const b = Math.round(fr.size * Math.min(w, h));
   let W = w + 2 * b, H = h + 2 * b, x = b, y = b;
-  if (state.frame.square) { const S = Math.max(W, H); x = Math.round((S - w) / 2); y = Math.round((S - h) / 2); W = H = S; }
-  return { W, H, x, y };
+  if (fr.square) { const S = Math.max(W, H); x = Math.round((S - w) / 2); y = Math.round((S - h) / 2); W = H = S; }
+  return { W, H, x, y, bar: null };
+}
+
+/* ---------- Khung thông tin máy chụp ---------- */
+const infoCanvas = el('<canvas class="infobar" hidden></canvas>');
+dom.frame.append(infoCanvas);
+function infoTextColor(bg) {
+  const n = parseInt(bg.slice(1), 16), r = n >> 16, g = (n >> 8) & 255, b = n & 255;
+  return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? ['#141414', '#6b6b6b'] : ['#f4f4f4', '#a8a8a8'];
+}
+function fitText(ctx, text, maxW) {
+  if (!text || ctx.measureText(text).width <= maxW) return text || '';
+  let t = text;
+  while (t.length > 1 && ctx.measureText(t + '…').width > maxW) t = t.slice(0, -1);
+  return t + '…';
+}
+// Vẽ dải thông tin vào vùng (x, y, w, h) của ctx
+function drawInfoBar(ctx, x, y, w, h) {
+  const fr = state.frame, info = fr.info;
+  const [c1, c2] = infoTextColor(fr.color);
+  ctx.save();
+  ctx.fillStyle = fr.color; ctx.fillRect(x, y, w, h);
+  const pad = h * 0.42, mid = y + h / 2;
+  const big = h * 0.26, small = h * 0.19;
+  const font = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "Segoe UI", Roboto, sans-serif';
+  const half = (w - pad * 2) / 2 - h * 0.3;
+  ctx.textBaseline = 'alphabetic';
+  // trái: máy + ống kính
+  ctx.textAlign = 'left';
+  const cam = info.camera || 'Sắc Lab';
+  ctx.fillStyle = c1;
+  if (fr.shotOn) {
+    ctx.font = `400 ${big}px ${font}`;
+    const pre = 'Shot on ';
+    const pw = ctx.measureText(pre).width;
+    ctx.fillText(pre, x + pad, mid - h * 0.04);
+    ctx.font = `700 ${big}px ${font}`;
+    ctx.fillText(fitText(ctx, cam, half - pw), x + pad + pw, mid - h * 0.04);
+  } else {
+    ctx.font = `700 ${big}px ${font}`;
+    ctx.fillText(fitText(ctx, cam, half), x + pad, mid - h * 0.04);
+  }
+  ctx.fillStyle = c2; ctx.font = `400 ${small}px ${font}`;
+  if (info.lens) ctx.fillText(fitText(ctx, info.lens, half), x + pad, mid + h * 0.26);
+  // phải: thông số + ngày giờ, địa điểm
+  ctx.textAlign = 'right';
+  ctx.fillStyle = c1; ctx.font = `600 ${big}px ${font}`;
+  const rx = x + w - pad;
+  const shot = info.shot || '';
+  if (shot) ctx.fillText(fitText(ctx, shot, half), rx, mid - h * 0.04);
+  const sub = [info.date, info.place].filter(Boolean).join('  ·  ');
+  ctx.fillStyle = c2; ctx.font = `400 ${small}px ${font}`;
+  if (sub) ctx.fillText(fitText(ctx, sub, half), rx, shot ? mid + h * 0.26 : mid + small * 0.35);
+  // vạch ngăn
+  const rw = Math.max(ctx.measureText(sub).width, (ctx.font = `600 ${big}px ${font}`, ctx.measureText(shot).width));
+  const lx = rx - Math.min(rw, half) - h * 0.28;
+  if (shot || sub) { ctx.fillStyle = c2; ctx.globalAlpha = 0.5; ctx.fillRect(lx, mid - h * 0.24, Math.max(1, h * 0.012), h * 0.48); }
+  ctx.restore();
+}
+function drawInfoPreview(scale) {
+  const f = frameGeom(work.width, work.height);
+  if (!f.bar) { infoCanvas.hidden = true; return; }
+  const dpr = Math.min(3, window.devicePixelRatio || 1) * Math.min(3, view.z || 1);
+  const cw = f.W * scale, ch = f.bar.h * scale;
+  infoCanvas.hidden = false;
+  infoCanvas.style.cssText = `position:absolute;left:0;top:${f.bar.y * scale}px;width:${cw}px;height:${ch}px`;
+  infoCanvas.width = Math.max(1, Math.round(cw * dpr)); infoCanvas.height = Math.max(1, Math.round(ch * dpr));
+  const ctx = infoCanvas.getContext('2d');
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  drawInfoBar(ctx, 0, 0, cw, ch);
+}
+function fmtDate(d) { return d ? d.replace(/^(\d{4})-(\d{2})-(\d{2})/, '$1.$2.$3') : ''; }
+function fmtGps(g) {
+  if (!g) return '';
+  const f = (v, p, n) => `${Math.abs(v).toFixed(4)}°${v >= 0 ? p : n}`;
+  return `${f(g.lat, 'N', 'S')} ${f(g.lon, 'E', 'W')}`;
+}
+async function infoFromFile(file) {
+  try {
+    const m = await import('./exif.js');
+    const ex = await m.readExif(file);
+    if (!ex) return null;
+    return { camera: m.cameraLabel(ex) || '', lens: m.lensLabel(ex) || '', shot: m.shotSummary(ex) || '', date: fmtDate(ex.date), place: fmtGps(ex.gps) };
+  } catch (e) { console.warn('exif', e); return null; }
 }
 function layout() {
   if (!hasImage) return;
@@ -185,6 +276,7 @@ function layout() {
   fs.left = pad + (vw - f.W * s) / 2 + 'px'; fs.top = pad + (vh - f.H * s) / 2 + 'px';
   fs.background = (f.W > w || f.H > h) ? state.frame.color : 'transparent';
   ss.left = f.x * s + 'px'; ss.top = f.y * s + 'px'; ss.width = w * s + 'px'; ss.height = h * s + 'px';
+  drawInfoPreview(s);
   view.fx = pad + (vw - f.W * s) / 2; view.fy = pad + (vh - f.H * s) / 2;
   view.W = f.W * s; view.H = f.H * s;
   applyView();
@@ -261,6 +353,7 @@ function animZoomAt(z, cx, cy) {
 
   vp.addEventListener('pointerdown', (e) => {
     if (!active() || !dom.frame.contains(e.target) && e.target !== vp) return;
+    if (e.target.closest && e.target.closest('.cmp-knob, .cmp-line')) return;
     const p = local(e);
     ptrs.set(e.pointerId, { ...p, t: performance.now(), sx: p.x, sy: p.y });
     const mode = overlayMode();
@@ -342,6 +435,39 @@ function animZoomAt(z, cx, cy) {
     zoomAt(view.z * Math.exp(-e.deltaY * 0.0022), p.x, p.y);
   }, { passive: false });
   vp.addEventListener('dblclick', (e) => e.preventDefault());
+})();
+
+/* ---------- So sánh ảnh gốc bằng thanh kéo ---------- */
+const cmpEl = el(`<div class="cmp" hidden><div class="cmp-line"></div><div class="cmp-knob"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6l-5 6 5 6M15 6l5 6-5 6"/></svg></div><span class="cmp-tag l">GỐC</span><span class="cmp-tag r">ĐÃ CHỈNH</span></div>`);
+dom.stage.append(cmpEl);
+function clipOverlays() {
+  for (const c of dom.stage.children) {
+    if (c === dom.gl || c === cmpEl) continue;
+    c.style.clipPath = ui.split == null ? '' : `inset(0 0 0 ${(ui.split * 100).toFixed(2)}%)`;
+  }
+  if (ui.split != null) cmpEl.style.setProperty('--x', (ui.split * 100).toFixed(2) + '%');
+}
+function setSplit(v) {
+  if (!hasImage) return;
+  ui.split = v == null ? null : Math.min(1, Math.max(0, v));
+  cmpEl.hidden = ui.split == null;
+  $('#btnCompare').classList.toggle('on', ui.split != null);
+  renderNow();
+}
+(function splitDrag() {
+  let pid = null;
+  const move = (e) => {
+    const r = dom.stage.getBoundingClientRect();
+    setSplit((e.clientX - r.left) / r.width);
+  };
+  cmpEl.addEventListener('pointerdown', (e) => {
+    if (!e.target.closest('.cmp-knob, .cmp-line')) return;
+    e.preventDefault(); e.stopPropagation();
+    pid = e.pointerId; try { cmpEl.setPointerCapture(pid); } catch (_) { /* sự kiện giả lập */ } move(e);
+  });
+  cmpEl.addEventListener('pointermove', (e) => { if (e.pointerId === pid) { e.preventDefault(); move(e); } });
+  const up = (e) => { if (e.pointerId === pid) pid = null; };
+  cmpEl.addEventListener('pointerup', up); cmpEl.addEventListener('pointercancel', up);
 })();
 
 function setWork(canvas) {
@@ -443,6 +569,7 @@ async function openFile(file) {
   busy('Đang mở ảnh…');
   await nextFrame();
   try {
+    const infoP = infoFromFile(file);
     const { isRawFile, decodeRaw } = await import('./raw.js');
     let canvas;
     if (isRawFile(file)) {
@@ -465,17 +592,18 @@ async function openFile(file) {
         c.drawImage(im, 0, 0, w, h);
       } finally { URL.revokeObjectURL(url); }
     }
-    startWith(canvas);
+    startWith(canvas, await infoP);
   } catch (e) {
     console.error(e);
     toast(e && e.message && e.message !== 'decode' ? e.message : 'Không mở được file này. Hãy thử ảnh JPEG, PNG, HEIC hoặc file RAW khác.', 4500);
   } finally { busy(null); }
 }
-function startWith(canvas) {
+function startWith(canvas, info) {
   if (original && original !== canvas) { if (work !== original) freeCanvas(work); freeCanvas(original); work = null; }
   original = canvas;
   hasImage = true;
   state = newState();
+  if (info) Object.assign(state.frame.info, info);
   overlay.setState(null);
   dom.empty.hidden = true; dom.frame.hidden = false; dom.panel.hidden = false; dom.tabs.hidden = false;
   if (ui.tab === 'crop') closeCrop(), ui.tab = 'looks';
@@ -762,14 +890,42 @@ const panels = {
   },
 
   frame(p) {
-    p.append(slider({ label: 'Độ dày', min: 0, max: 100, value: Math.round(state.frame.size / 0.12 * 100), onInput: (v) => { state.frame.size = v / 100 * 0.12; layout(); } }));
-    p.append(swatches(FRAME_COLORS, state.frame.color, (c) => { state.frame.color = c; layout(); commit(); renderPanel(); }), gap());
+    const fr = state.frame;
+    const seg = el('<div class="seg"></div>');
+    for (const [k, name] of [['border', 'Viền'], ['info', 'Thông tin máy']]) {
+      const b = el(`<button class="${fr.mode === k ? 'on' : ''}">${name}</button>`);
+      b.addEventListener('click', () => { fr.mode = k; if (k === 'info' && fr.color === '#111111' && false) fr.color = '#ffffff'; layout(); commit(); renderPanel(); });
+      seg.append(b);
+    }
+    p.append(seg, gap());
+    if (fr.mode === 'info') {
+      const fields = [['camera', 'Máy', 'iPhone 14 Pro Max'], ['lens', 'Ống kính', '24mm f/1.78'], ['shot', 'Thông số', '24mm  f/1.8  1/125s  ISO 100'], ['date', 'Ngày giờ', '2026.12.18 09:41'], ['place', 'Địa điểm', 'Hà Nội']];
+      const k = ui.infoField || 'camera';
+      p.append(chips(fields.map((f) => [f[1], f[0]]), (f) => f[1] === k, (f) => { ui.infoField = f[1]; renderPanel(); }), gap());
+      const cur = fields.find((f) => f[0] === k);
+      const row = el(`<div class="row"><input class="field" id="infoIn" enterkeyhint="done" placeholder="${esc(cur[2])}" value="${esc(fr.info[k] || '')}"></div>`);
+      const inp = $('input', row);
+      inp.addEventListener('input', () => { fr.info[k] = inp.value; layout(); });
+      inp.addEventListener('change', () => commit());
+      inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); });
+      p.append(row, gap());
+      const opts = el('<div class="scroll"></div>');
+      const so = el(`<button class="chip${fr.shotOn ? ' on' : ''}">Shot on</button>`);
+      so.addEventListener('click', () => { fr.shotOn = !fr.shotOn; layout(); commit(); renderPanel(); });
+      opts.append(so);
+      p.append(opts, gap());
+      p.append(swatches(FRAME_COLORS, fr.color, (c) => { fr.color = c; layout(); commit(); renderPanel(); }));
+      p.append(el('<div class="note">Thông tin lấy tự động từ EXIF của ảnh; chạm vào từng mục để sửa. Ảnh chọn từ thư viện Ảnh có thể đã bị iOS bỏ vị trí.</div>'));
+      return;
+    }
+    p.append(slider({ label: 'Độ dày', min: 0, max: 100, value: Math.round(fr.size / 0.12 * 100), onInput: (v) => { fr.size = v / 100 * 0.12; layout(); } }));
+    p.append(swatches(FRAME_COLORS, fr.color, (c) => { fr.color = c; layout(); commit(); renderPanel(); }), gap());
     const row = el('<div class="scroll"></div>');
     const add = (name, on, fn) => { const b = el(`<button class="chip${on ? ' on' : ''}">${name}</button>`); b.addEventListener('click', fn); row.append(b); };
-    add('Nền vuông 1:1', state.frame.square, () => { state.frame.square = !state.frame.square; layout(); commit(); renderPanel(); });
-    add('Viền mỏng', false, () => { state.frame.size = 0.025; layout(); commit(); renderPanel(); });
-    add('Viền dày', false, () => { state.frame.size = 0.07; layout(); commit(); renderPanel(); });
-    add('Bỏ khung', false, () => { state.frame.size = 0; state.frame.square = false; layout(); commit(); renderPanel(); });
+    add('Nền vuông 1:1', fr.square, () => { fr.square = !fr.square; layout(); commit(); renderPanel(); });
+    add('Viền mỏng', false, () => { fr.size = 0.025; layout(); commit(); renderPanel(); });
+    add('Viền dày', false, () => { fr.size = 0.07; layout(); commit(); renderPanel(); });
+    add('Bỏ khung', false, () => { fr.size = 0; fr.square = false; layout(); commit(); renderPanel(); });
     p.append(row);
   },
 };
@@ -779,7 +935,7 @@ function markDirty() {
 }
 function renderPanel() {
   if (!hasImage) return;
-  const keepFocus = document.activeElement && document.activeElement.id === 'txt';
+  const keepFocus = document.activeElement && (document.activeElement.id === 'txt' || document.activeElement.id === 'infoIn');
   if (keepFocus) return; // đang gõ chữ: không dựng lại để khỏi mất bàn phím
   dom.panel.textContent = '';
   panels[ui.tab](dom.panel);
@@ -931,7 +1087,9 @@ async function exportImage(fmt, maxSide) {
     engine.render(state.params, { lutAmt: state.lookAmt, hsl: state.hsl });
     const ctx = out.getContext('2d');
     ctx.fillStyle = state.frame.color; ctx.fillRect(0, 0, out.width, out.height);
-    const ox = Math.round((out.width - w) * (f.W > w0 ? f.x / (f.W - w0) : 0)), oy = Math.round((out.height - h) * (f.H > h0 ? f.y / (f.H - h0) : 0));
+    const sx = out.width / f.W, sy = out.height / f.H;
+    const ox = Math.round(f.x * sx), oy = Math.round(f.y * sy);
+    if (f.bar) drawInfoBar(ctx, 0, Math.round(f.bar.y * sy), out.width, out.height - Math.round(f.bar.y * sy));
     ctx.drawImage(engine.canvas, ox, oy);
     if (!overlay.isEmpty()) { if (overlay.whenReady) await overlay.whenReady(); ctx.save(); ctx.translate(ox, oy); overlay.renderTo(ctx, w, h); ctx.restore(); }
   } finally {
@@ -1025,15 +1183,12 @@ function init() {
     toast('Đã đặt lại màu và thông số. Phần cắt, chữ, hình vẽ được giữ nguyên.', 3200);
   });
 
-  const cmp = $('#btnCompare');
-  const setCmp = (on) => {
-    if (!hasImage || comparing === on) return;
-    comparing = on; dom.badge.hidden = !on;
-    for (const c of dom.stage.children) if (c !== dom.gl) c.style.visibility = on ? 'hidden' : '';
-    renderNow();
-  };
-  cmp.addEventListener('pointerdown', (e) => { e.preventDefault(); cmp.setPointerCapture(e.pointerId); setCmp(true); });
-  for (const ev of ['pointerup', 'pointercancel', 'lostpointercapture']) cmp.addEventListener(ev, () => setCmp(false));
+  // bấm nút trong bảng khi đang gõ: thả bàn phím trước để bảng được vẽ lại
+  dom.panel.addEventListener('pointerdown', (e) => {
+    const ae = document.activeElement;
+    if (e.target.closest('button') && ae && ae.matches && ae.matches('input.field')) ae.blur();
+  }, true);
+  $('#btnCompare').addEventListener('click', () => setSplit(ui.split == null ? 0.5 : null));
 
   document.addEventListener('gesturestart', (e) => e.preventDefault());
   document.addEventListener('dragover', (e) => e.preventDefault());
