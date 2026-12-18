@@ -210,3 +210,14 @@ input[type=range]::-moz-range-thumb { width: 24px; height: 24px; border-radius: 
 .ai-btn { width: 100%; padding: 13px 14px; border-radius: 14px; font-weight: 700; font-size: 15px; color: #1a1205;
   background: linear-gradient(100deg, #ffd27a, #f5b83d 45%, #ff8a6a); box-shadow: 0 4px 16px rgba(245,184,61,.25); }
 .ai-btn:active { transform: scale(.98); }
+
+/* Ghép ảnh */
+.cta.alt { background: transparent; color: var(--accent); border: 1.5px solid var(--accent); margin-top: 10px; }
+#collage { position: fixed; inset: 0; z-index: 50; display: flex; flex-direction: column; background: var(--bg); }
+#collage .cl-btn { height: 36px; padding: 0 12px; color: var(--muted); font-size: 15px; }
+#collage .cl-stage { position: relative; flex: 1; min-height: 0; touch-action: none; }
+#collage .cl-panel { flex: none; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 0 calc(var(--sab, 0px) + 8px); }
+#collage .cl-body { min-height: 150px; }
+#collage .cl-tabs { margin-top: 10px; }
+#collage .sl { padding: 4px 14px; }
+#busy, #toast { z-index: 70; }

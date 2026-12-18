@@ -804,6 +804,28 @@ async function openFile(file) {
     toast(e && e.message && e.message !== 'decode' ? e.message : 'Không mở được file này. Hãy thử ảnh JPEG, PNG, HEIC hoặc file RAW khác.', 4500);
   } finally { busy(null); }
 }
+async function loadForCollage(files) {
+  const out = [];
+  for (const f of files) {
+    const url = URL.createObjectURL(f);
+    try {
+      const im = await loadImg(url);
+      const k = Math.min(1, 2048 / Math.max(im.naturalWidth, im.naturalHeight));
+      const c = makeCanvas(Math.round(im.naturalWidth * k), Math.round(im.naturalHeight * k));
+      const x = c.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(im, 0, 0, c.width, c.height);
+      out.push(c);
+    } catch (_) { toast(`Bỏ qua ${f.name}: không đọc được (file RAW hãy mở riêng).`, 3000); }
+    finally { URL.revokeObjectURL(url); }
+  }
+  return out;
+}
+async function startCollage() {
+  const { openCollage } = await import('./collage-ui.js');
+  openCollage({
+    loadFiles: loadForCollage, toast, busy,
+    onDone: (canvas) => { const d = new Date(), z = (n) => String(n).padStart(2, '0'); ui.fileDate = `${d.getFullYear()}.${z(d.getMonth() + 1)}.${z(d.getDate())}`; startWith(canvas, {}); setTab('looks'); toast('Đã ghép xong. Chỉnh màu, thêm chữ rồi bấm Lưu.'); },
+  });
+}
 function startWith(canvas, info) {
   if (original && original !== canvas) { if (work !== original) freeCanvas(work); freeCanvas(original); work = null; }
   original = canvas;
@@ -1533,7 +1555,17 @@ function init() {
   }
 
   const pick = () => { dom.file.value = ''; dom.file.click(); };
-  $('#btnOpen').addEventListener('click', pick);
+  $('#btnOpen').addEventListener('click', () => {
+    if (!hasImage) { pick(); return; }
+    const c = dom.sheetCard; c.textContent = '';
+    const a = el('<button class="big">Mở ảnh khác</button>'), b = el('<button class="big">Ghép nhiều ảnh</button>'), n = el('<button class="big alt">Huỷ</button>');
+    a.addEventListener('click', () => { closeSheet(); pick(); });
+    b.addEventListener('click', () => { closeSheet(); startCollage(); });
+    n.addEventListener('click', closeSheet);
+    c.append(el('<h2>Mở</h2>'), a, b, n);
+    dom.sheet.hidden = false;
+  });
+  $('#btnCollage').addEventListener('click', startCollage);
   $('#btnPick').addEventListener('click', pick);
   $('#btnSample').addEventListener('click', () => startWith(sampleImage()));
   dom.file.addEventListener('change', () => { const f = dom.file.files[0]; if (f) openFile(f); });
