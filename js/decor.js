@@ -269,7 +269,29 @@ function grow(rnd, x, y, ang, len, wid, depth, out, spread = 0.55) {
   } else out.tips.push([cx, cy, a]);
   return out;
 }
+let curG = null; // khung đang vẽ (để giấu gốc cành)
+// kéo dài gốc cành ra tới mép ảnh khung, phần đi qua ảnh bị giấu sau ảnh: không lộ đoạn cụt
+function branchRoot(ctx, br, col) {
+  const g = curG, s0 = br.segs[0];
+  if (!g || !s0) return;
+  const [x0, y0, x1, y1, w0] = s0;
+  const L = Math.hypot(x1 - x0, y1 - y0) || 1, ux = (x0 - x1) / L, uy = (y0 - y1) / L;
+  const far = Math.hypot(g.W, g.H) * 1.5, ex = x0 + ux * far, ey = y0 + uy * far;
+  const nx = -uy, ny = ux, wf = w0 * 1.25;
+  ctx.save();
+  ctx.beginPath(); ctx.rect(-far, -far, g.W + 2 * far, g.H + 2 * far);
+  if (g.clip) { if (typeof g.clip === 'function') g.clip(ctx); else clipShapePath(ctx, g.clip); }
+  else ctx.rect(g.x, g.y, g.w, g.h);
+  ctx.clip('evenodd');
+  ctx.fillStyle = rgb(col);
+  ctx.beginPath();
+  ctx.moveTo(x0 + nx * w0 / 2, y0 + ny * w0 / 2); ctx.lineTo(ex + nx * wf / 2, ey + ny * wf / 2);
+  ctx.lineTo(ex - nx * wf / 2, ey - ny * wf / 2); ctx.lineTo(x0 - nx * w0 / 2, y0 - ny * w0 / 2); ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+}
 function drawBranch(ctx, br, col) {
+  branchRoot(ctx, br, col);
   ctx.fillStyle = rgb(col);
   ctx.beginPath();
   for (const [x0, y0, x1, y1, w0, w1] of br.segs) {
@@ -933,7 +955,7 @@ def('film', 'Phim âm bản', 'classic', {
       // chữ cạnh phim
       ctx.fillStyle = 'rgba(255,148,48,0.88)';
       ctx.font = `700 ${B * 0.14}px ${MONO}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
-      const ty2 = B * 0.76, labels = side === 0 ? ['SẮC LAB 400', '▸ 14', '14A', '▸ 15'] : ['15A', '▸ 15', 'SẮC LAB 400', '▸ 16'];
+      const ty2 = B * 0.76, labels = side === 0 ? ['MẬT MÍA 400', '▸ 14', '14A', '▸ 15'] : ['15A', '▸ 15', 'MẬT MÍA 400', '▸ 16'];
       labels.forEach((t, k) => ctx.fillText(t, L * (0.06 + k * 0.24), ty2));
       ctx.restore();
     });
@@ -995,7 +1017,7 @@ def('stamp', 'Tem thư', 'classic', {
     ctx.beginPath(); ctx.arc(cx, cy, R, 0, TAU); ctx.stroke();
     ctx.beginPath(); ctx.arc(cx, cy, R * 0.8, 0, TAU); ctx.stroke();
     ctx.font = `700 ${R * 0.28}px ${SANS}`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-    ctx.fillText('SẮC LAB', cx, cy - R * 0.18); ctx.font = `${R * 0.22}px ${SANS}`; ctx.fillText('★ ★ ★', cx, cy + R * 0.2);
+    ctx.fillText('MẬT MÍA', cx, cy - R * 0.18); ctx.font = `${R * 0.22}px ${SANS}`; ctx.fillText('★ ★ ★', cx, cy + R * 0.2);
     ctx.lineWidth = S * 0.005;
     for (let k = 0; k < 4; k++) {
       const yy = cy - R * 0.45 + k * R * 0.3; ctx.beginPath();
@@ -2212,7 +2234,7 @@ export function decorGeom(id, w, h) {
 }
 function safe(ctx, fn) { ctx.save(); try { fn(); } finally { ctx.restore(); } }
 export function drawDecorUnder(ctx, id, g, opts = {}) { const d = MAP[id]; if (d && d.under) safe(ctx, () => d.under(ctx, g, opts || {})); }
-export function drawDecorOver(ctx, id, g, opts = {}) { const d = MAP[id]; if (d && d.over) safe(ctx, () => d.over(ctx, g, opts || {})); }
+export function drawDecorOver(ctx, id, g, opts = {}) { const d = MAP[id]; if (d && d.over) { curG = g; try { safe(ctx, () => d.over(ctx, g, opts || {})); } finally { curG = null; } } }
 export function applyClip(ctx, g) {
   if (!g || !g.clip) return;
   ctx.beginPath();

@@ -9,7 +9,7 @@ const COLORS = ['#ffffff', '#f4efe6', '#111111', '#2a2a2e', '#f6d6dc', '#ffe9b0'
 const GRADS = [['#ffd1dc', '#c7e3ff'], ['#ffe29f', '#ffa99f'], ['#a1ffce', '#faffd1'], ['#c2e9fb', '#a1c4fd'], ['#2b1055', '#d53369'], ['#0f2027', '#2c5364']];
 
 // loadFiles(FileList) -> Promise<canvas[]> ; onDone(canvas) ; toast(msg) ; busy(msg|null)
-export function openCollage({ loadFiles, onDone, toast, busy }) {
+export function openCollage({ loadFiles, onDone, toast, busy, initial }) {
   const root = el(`<div id="collage">
     <header class="topbar"><button class="cl-btn" data-a="x">Huỷ</button><div class="brand">GHÉP ẢNH</div><button class="save" data-a="ok">Xong</button></header>
     <div class="cl-stage"></div>
@@ -31,6 +31,7 @@ export function openCollage({ loadFiles, onDone, toast, busy }) {
     onSelect: () => {},
   });
   ed.setAspect(1);
+  if (initial && initial.length) { photos = initial.slice(0, 20); ed.setPhotos(photos); autoLayout(); }
 
   function pickPhotos(single) {
     input.multiple = !single;

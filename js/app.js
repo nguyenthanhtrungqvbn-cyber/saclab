@@ -31,6 +31,7 @@ const I = {
   light: svg('<circle cx="12" cy="12" r="4.500"/><path d="M12 2v2.500M12 19.500V22M2 12h2.500M19.500 12H22M5 5l1.800 1.800M17.200 17.200L19 19M5 19l1.800-1.800M17.200 6.800L19 5"/>'),
   beauty: svg('<path d="M12 3l1.600 4.400L18 9l-4.400 1.600L12 15l-1.600-4.400L6 9l4.400-1.600z"/><path d="M19 15l.700 1.800L21.500 17.500l-1.800.700L19 20l-.700-1.800L16.500 17.500l1.800-.700z"/>'),
   frame: svg('<rect x="3" y="3" width="18" height="18" rx="2"/><rect x="7" y="7" width="10" height="10" rx="1"/>'),
+  collage: svg('<rect x="3" y="3" width="8" height="11" rx="1.500"/><rect x="13" y="3" width="8" height="7" rx="1.500"/><rect x="3" y="16" width="8" height="5" rx="1.500"/><rect x="13" y="12" width="8" height="9" rx="1.500"/>'),
   blur: svg('<circle cx="12" cy="8" r="3.2"/><path d="M6 20c.6-3.600 3-5.500 6-5.500s5.400 1.900 6 5.500"/><path d="M3 4h2M3 8h2M3 12h2M19 4h2M19 8h2M19 12h2" opacity=".55"/>'),
   none: svg('<circle cx="12" cy="12" r="9"/><path d="M5.600 5.600l12.800 12.800"/>'),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
@@ -51,10 +52,18 @@ const I = {
 };
 
 /* ---------- Danh mục ---------- */
+// thanh mục dưới: mỗi mục có thể gồm vài bảng con
 const TABS = [
-  ['looks', 'Màu phim', I.looks], ['light', 'Ánh sáng', I.light], ['adjust', 'Chỉnh sửa', I.adjust], ['crop', 'Cắt xoay', I.crop], ['beauty', 'Làm đẹp', I.beauty], ['blur', 'Phông & mờ', I.blur],
-  ['text', 'Chữ', I.text], ['sticker', 'Nhãn dán', I.sticker], ['draw', 'Vẽ', I.draw], ['frame', 'Khung', I.frame],
+  ['looks', 'Màu phim', I.looks, ['looks']],
+  ['edit', 'Chỉnh sửa', I.adjust, ['adjust', 'light', 'crop']],
+  ['beauty', 'Làm đẹp', I.beauty, ['beauty']],
+  ['blur', 'Phông & mờ', I.blur, ['blur']],
+  ['deco', 'Chữ & vẽ', I.text, ['text', 'sticker', 'draw']],
+  ['frame', 'Khung', I.frame, ['frame']],
+  ['collage', 'Ghép ảnh', I.collage, null],
 ];
+const SUB_NAMES = { adjust: 'Chỉnh màu', light: 'Ánh sáng', crop: 'Cắt xoay', text: 'Chữ', sticker: 'Nhãn dán', draw: 'Vẽ' };
+const groupOf = (tab) => TABS.find((t) => t[3] && t[3].includes(tab));
 // [key, nhãn, min, max]
 const ADJ = [
   ['exposure', 'Phơi sáng', -100, 100], ['contrast', 'Tương phản', -100, 100], ['highlights', 'Vùng sáng', -100, 100],
@@ -99,6 +108,7 @@ const ui = {
   beautyMode: 'face',
   beautyBrush: { heal: { size: 0.02 }, smooth: { size: 0.05, strength: 0.6 } },
   blurMode: 'bokeh',
+  lastSub: {},
   blurBrush: { mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 } },
 };
 let original = null, work = null, preview = null;
@@ -259,7 +269,7 @@ function drawInfoBar(ctx, x, y, w, h) {
   ctx.textBaseline = 'alphabetic';
   // trái: máy + ống kính
   ctx.textAlign = 'left';
-  const cam = info.camera || 'Sắc Lab';
+  const cam = info.camera || 'Mật Mía Lab';
   ctx.fillStyle = c1;
   if (fr.shotOn) {
     ctx.font = `400 ${big}px ${font}`;
@@ -315,7 +325,7 @@ function infoBlockURL() {
   const font = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "Helvetica Neue", "Segoe UI", Roboto, sans-serif';
   const extras = (info.extra || []).filter((e) => e.value && e.value.trim()).map((e) => (e.label && e.label.trim() ? `${e.label.trim()}: ${e.value.trim()}` : e.value.trim()));
   const lines = [];
-  lines.push({ pre: fr.shotOn ? 'Shot on ' : '', main: info.camera || 'Sắc Lab', size: 64, weight: 700 });
+  lines.push({ pre: fr.shotOn ? 'Shot on ' : '', main: info.camera || 'Mật Mía Lab', size: 64, weight: 700 });
   if (info.shot) lines.push({ main: info.shot, size: 44, weight: 600 });
   const l3 = [info.lens, ...extras].filter(Boolean).join('  ·  ');
   if (l3) lines.push({ main: l3, size: 36, weight: 400 });
@@ -453,14 +463,15 @@ function syncLight() {
     syncLight(); render();
   };
   dom.viewport.addEventListener('pointerdown', (e) => {
+    if (e.isPrimary) pid = null; // ngón trước bị nhấc ra ngoài ảnh: bỏ, không kẹt
     if (ui.tab !== 'light' || !hasImage || !state.light.id || pid !== null) return;
-    if (!dom.frame.contains(e.target)) return;
+    if (!dom.frame.contains(e.target) && e.target !== dom.viewport) return;
     pid = e.pointerId; set(e);
-  });
-  dom.viewport.addEventListener('pointermove', (e) => { if (e.pointerId === pid) set(e); });
+  }, { capture: true });
+  window.addEventListener('pointermove', (e) => { if (e.pointerId === pid) set(e); }, { capture: true });
   const up = (e) => { if (e.pointerId === pid) { pid = null; commit(); } };
-  dom.viewport.addEventListener('pointerup', up);
-  dom.viewport.addEventListener('pointercancel', (e) => { if (e.pointerId === pid) pid = null; });
+  window.addEventListener('pointerup', up, { capture: true });
+  window.addEventListener('pointercancel', up, { capture: true });
 })();
 function zoomAt(z, cx, cy) {
   // giữ nguyên điểm ảnh đang nằm dưới (cx, cy) (toạ độ trong viewport)
@@ -491,6 +502,7 @@ function animZoomAt(z, cx, cy) {
 
   vp.addEventListener('pointerdown', (e) => {
     if (!active() || !dom.frame.contains(e.target) && e.target !== vp) return;
+    if (e.isPrimary) { ptrs.clear(); g = null; } // ngón đầu tiên: xoá các ngón cũ bị kẹt
     if (e.target.closest && e.target.closest('.cmp-knob, .cmp-line')) return;
     const p = local(e);
     ptrs.set(e.pointerId, { ...p, t: performance.now(), sx: p.x, sy: p.y });
@@ -516,14 +528,19 @@ function animZoomAt(z, cx, cy) {
         swallow(e);
         return;
       }
-      if (mode === 'idle' && view.z > 1) {
+      if (mode === 'idle' && ui.split != null) {
+        // đang so sánh: kéo một ngón ở đâu trên ảnh cũng dời được đường chia
+        g = { type: 'split' };
+        splitTo(e.clientX);
+        swallow(e);
+      } else if (mode === 'idle' && view.z > 1) {
         g = { type: 'pan', x0: p.x, y0: p.y, tx0: view.tx, ty0: view.ty };
         swallow(e);
       } else g = null;
     }
   }, { capture: true });
 
-  vp.addEventListener('pointermove', (e) => {
+  window.addEventListener('pointermove', (e) => {
     if (!ptrs.has(e.pointerId)) return;
     const p = local(e);
     const rec = ptrs.get(e.pointerId);
@@ -542,7 +559,8 @@ function animZoomAt(z, cx, cy) {
       view.tx = g.tx0 + p.x - g.x0; view.ty = g.ty0 + p.y - g.y0;
       applyView();
       swallow(e);
-    } else if (g.type === 'done') swallow(e);
+    } else if (g.type === 'split') { splitTo(e.clientX); swallow(e); }
+    else if (g.type === 'done') swallow(e);
   }, { capture: true });
 
   const end = (e) => {
@@ -550,7 +568,7 @@ function animZoomAt(z, cx, cy) {
     const rec = ptrs.get(e.pointerId);
     ptrs.delete(e.pointerId);
     const took = !!g;
-    if (g && g.type === 'pinch' && ptrs.size === 1 && overlayMode() === 'idle' && view.z > 1) {
+    if (g && g.type === 'pinch' && ptrs.size === 1 && overlayMode() === 'idle' && view.z > 1 && ui.split == null) {
       const [r] = [...ptrs.values()];
       g = { type: 'pan', x0: r.x, y0: r.y, tx0: view.tx, ty0: view.ty };
     } else if (ptrs.size === 0) {
@@ -562,8 +580,9 @@ function animZoomAt(z, cx, cy) {
     }
     if (took) swallow(e);
   };
-  vp.addEventListener('pointerup', end, { capture: true });
-  vp.addEventListener('pointercancel', end, { capture: true });
+  // nghe ở cả cửa sổ: nhấc ngón ở ngoài ảnh (trên bảng công cụ) vẫn được tính
+  window.addEventListener('pointerup', end, { capture: true });
+  window.addEventListener('pointercancel', end, { capture: true });
 
   // máy tính: lăn chuột để phóng to
   vp.addEventListener('wheel', (e) => {
@@ -585,6 +604,10 @@ function clipOverlays() {
   }
   if (ui.split != null) cmpEl.style.setProperty('--x', (ui.split * 100).toFixed(2) + '%');
 }
+function splitTo(clientX) {
+  const r = dom.stage.getBoundingClientRect();
+  if (r.width) setSplit((clientX - r.left) / r.width);
+}
 function setSplit(v) {
   if (!hasImage) return;
   ui.split = v == null ? null : Math.min(1, Math.max(0, v));
@@ -603,9 +626,9 @@ function setSplit(v) {
     e.preventDefault(); e.stopPropagation();
     pid = e.pointerId; try { cmpEl.setPointerCapture(pid); } catch (_) { /* sự kiện giả lập */ } move(e);
   });
-  cmpEl.addEventListener('pointermove', (e) => { if (e.pointerId === pid) { e.preventDefault(); move(e); } });
+  window.addEventListener('pointermove', (e) => { if (e.pointerId === pid) { e.preventDefault(); move(e); } }, { capture: true });
   const up = (e) => { if (e.pointerId === pid) pid = null; };
-  cmpEl.addEventListener('pointerup', up); cmpEl.addEventListener('pointercancel', up);
+  window.addEventListener('pointerup', up, { capture: true }); window.addEventListener('pointercancel', up, { capture: true });
 })();
 
 function setWork(canvas) {
@@ -909,10 +932,21 @@ async function loadForCollage(files) {
   }
   return out;
 }
-async function startCollage() {
+async function startCollage(withCurrent) {
   const { openCollage } = await import('./collage-ui.js');
+  let initial = null;
+  if (withCurrent && hasImage) {
+    // ảnh đang sửa (đã áp màu, chữ, khung) làm ảnh đầu tiên
+    try {
+      busy('Đang chuẩn bị…');
+      const { blob } = await exportImage('jpg95', 2048);
+      const bmp = await createImageBitmap(blob);
+      const c = makeCanvas(bmp.width, bmp.height); c.getContext('2d').drawImage(bmp, 0, 0); bmp.close && bmp.close();
+      initial = [c];
+    } catch (e) { console.warn(e); } finally { busy(null); }
+  }
   openCollage({
-    loadFiles: loadForCollage, toast, busy,
+    loadFiles: loadForCollage, toast, busy, initial,
     onDone: (canvas) => { const d = new Date(), z = (n) => String(n).padStart(2, '0'); ui.fileDate = `${d.getFullYear()}.${z(d.getMonth() + 1)}.${z(d.getDate())}`; startWith(canvas, {}); setTab('looks'); toast('Đã ghép xong. Chỉnh màu, thêm chữ rồi bấm Lưu.'); },
   });
 }
@@ -1489,6 +1523,16 @@ function renderPanel() {
   const keepFocus = document.activeElement && (document.activeElement.id === 'txt' || document.activeElement.id === 'infoIn' || document.activeElement.id === 'infoLabel' || document.activeElement.id === 'decorTxt');
   if (keepFocus) return; // đang gõ chữ: không dựng lại để khỏi mất bàn phím
   dom.panel.textContent = '';
+  const grp = groupOf(ui.tab);
+  if (grp && grp[3].length > 1) {
+    const bar = el('<div class="subtabs"></div>');
+    for (const k of grp[3]) {
+      const b = el(`<button class="${k === ui.tab ? 'on' : ''}">${SUB_NAMES[k]}</button>`);
+      b.addEventListener('click', () => { if (k !== ui.tab) setTab(k); });
+      bar.append(b);
+    }
+    dom.panel.append(bar);
+  }
   panels[ui.tab](dom.panel);
 }
 function renderPanelKeepCrop() { renderPanel(); }
@@ -1503,7 +1547,9 @@ function syncBrushTool() {
 function setTab(tab) {
   if (ui.tab === 'crop' && tab !== 'crop') closeCrop();
   ui.tab = tab;
-  for (const b of dom.tabs.children) b.classList.toggle('on', b.dataset.tab === tab);
+  const grp = groupOf(tab);
+  if (grp) ui.lastSub[grp[0]] = tab;
+  for (const b of dom.tabs.children) b.classList.toggle('on', !!grp && b.dataset.tab === grp[0]);
   syncBrushTool();
   overlay.setMode(tab === 'draw' ? 'draw' : (tab === 'text' || tab === 'sticker') ? 'select' : 'idle');
   if (tab === 'draw') overlay.setBrush({ ...ui.brush });
@@ -1740,9 +1786,9 @@ function init() {
 
   $('#btnOpen').innerHTML = I.open; $('#btnUndo').innerHTML = I.undo; $('#btnRedo').innerHTML = I.redo;
   $('#btnReset').innerHTML = I.reset; $('#btnCompare').innerHTML = I.compare;
-  for (const [id, name, icon] of TABS) {
+  for (const [id, name, icon, subs] of TABS) {
     const b = el(`<button data-tab="${id}">${icon}<span>${name}</span></button>`);
-    b.addEventListener('click', () => setTab(id));
+    b.addEventListener('click', () => { if (!subs) startCollage(true); else setTab(ui.lastSub[id] || subs[0]); });
     dom.tabs.append(b);
   }
 
@@ -1767,11 +1813,19 @@ function init() {
   $('#btnSave').addEventListener('click', () => { if (ui.tab === 'crop') setTab('looks'); clearTimeout(commitTimer); commit(); saveSheet(); });
   dom.sheet.addEventListener('click', (e) => { if (e.target === dom.sheet) closeSheet(); });
   $('#btnReset').addEventListener('click', () => {
-    const keep = state.geom, keepR = state.retouch, hadFace = faceOn() || bgOn();
-    state = newState(); state.geom = keep; state.retouch = keepR;
-    if (hadFace) replaceWork(layers(base));
-    syncLook(); syncCurves(); syncLight(); layout(); render(); commit(); renderPanel();
-    toast('Đã đặt lại màu và thông số. Phần cắt, chữ, hình vẽ được giữ nguyên.', 3200);
+    if (!hasImage) return;
+    if (ui.tab === 'crop') closeCrop();
+    state = newState();
+    ui.infoSticker = null;
+    overlay.setState({ w: original.width, h: original.height, items: [], strokes: [] });
+    previewBase = null;
+    setSplit(null);
+    rebake();               // về ảnh gốc: bỏ cắt xoay, xoá mụn, mosaic, làm đẹp, xoá phông
+    resetView(true);
+    syncLook(); syncCurves(); syncLight(); layout(); render(); commit();
+    if (ui.tab === 'crop') openCrop();
+    renderPanel();
+    toast('Đã đặt lại về ảnh gốc. Bấm Hoàn tác nếu lỡ tay.', 3000);
   });
 
   // bấm nút trong bảng khi đang gõ: thả bàn phím trước để bảng được vẽ lại

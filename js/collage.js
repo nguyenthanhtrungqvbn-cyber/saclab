@@ -682,7 +682,7 @@ function buildFilm(n, W, H, o) {
     ctx.font = `700 ${fs}px ui-monospace, Menlo, Consolas, monospace`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
     for (let i = 0; i < n; i++) {
       const a = a0 + i * (fA + gapA) + fA / 2;
-      for (const [c, txt, aa] of [[c0 + side * 0.79, `${12 + i * 2}`, a - fA * 0.3], [c0 + side * 0.79, `▸ ${12 + i * 2}A`, a + fA * 0.22], [c0 + band - side * 0.79, 'SẮC 400', a]]) {
+      for (const [c, txt, aa] of [[c0 + side * 0.79, `${12 + i * 2}`, a - fA * 0.3], [c0 + side * 0.79, `▸ ${12 + i * 2}A`, a + fA * 0.22], [c0 + band - side * 0.79, 'MẬT MÍA 400', a]]) {
         const [x, y] = P(aa, c);
         ctx.save(); ctx.translate(x, y); if (vert) ctx.rotate(-Math.PI / 2); ctx.fillText(txt, 0, 0); ctx.restore();
       }

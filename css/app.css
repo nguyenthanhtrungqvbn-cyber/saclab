@@ -229,3 +229,9 @@ input[type=range]::-moz-range-thumb { width: 24px; height: 24px; border-radius: 
 .ov-canvas, .rt-overlay { z-index: 3; }
 .cmp { z-index: 4; }
 .seg.seg4 button { font-size: 12px; padding: 0 2px; white-space: nowrap; }
+
+/* bảng con trong một mục (Chỉnh sửa: Chỉnh màu / Ánh sáng / Cắt xoay…) */
+.subtabs { display: flex; gap: 18px; padding: 0 16px 8px; margin-bottom: 8px; border-bottom: 1px solid var(--line); }
+.subtabs button { font-size: 14px; font-weight: 600; color: var(--muted); padding: 4px 0; position: relative; }
+.subtabs button.on { color: var(--text, #fff); }
+.subtabs button.on::after { content: ""; position: absolute; left: 0; right: 0; bottom: -9px; height: 2px; border-radius: 2px; background: var(--accent); }
