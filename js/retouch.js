@@ -112,7 +112,7 @@ function healOp(ctx, W, H, op) {
   }
 
   // ----- candidate search -----
-  let best = null, bestCost = Infinity;
+  let best = null, bestCost = Infinity, bestOx = 0, bestOy = 0;
   if (ringS.length) {
     for (let di = 0; di < HEAL_DISTS.length; di++) {
       const dist = HEAL_DISTS[di] * r;
@@ -144,7 +144,7 @@ function healOp(ctx, W, H, op) {
         const intPen = 2.0 * Math.max(0, idev - 1.3 * Math.max(sv, tvarL) - 2);
         const texPen = 0.5 * Math.abs(sv - tvarL);
         const cost = (ssd + offPen + intPen + texPen) * (1 + 0.04 * di);
-        if (cost < bestCost) { bestCost = cost; best = off; }
+        if (cost < bestCost) { bestCost = cost; best = off; bestOx = ox; bestOy = oy; }
       }
     }
   }
@@ -182,21 +182,34 @@ function healOp(ctx, W, H, op) {
   }
 
   // ----- composite into the write box -----
+  // low band (3x3 binomial) blends linearly; the high band (grain) blends with variance
+  // normalisation so the feather zone keeps the same texture energy (no smooth "halo" ring).
   const ww = wx1 - wx0, wh = wy1 - wy0;
-  const out = new Float32Array(ww * wh * 3);
-  const wgt = new Float32Array(ww * wh);
+  const res = ctx.createImageData(ww, wh);
+  const rd = res.data;
   const R2 = Rb * Rb;
+  const low = (lx, ly, c) => {   // 3x3 binomial at region coords, clamped
+    let acc = 0;
+    for (let j = -1; j <= 1; j++) {
+      const yy = clamp(ly + j, 0, rh - 1), wy = j ? 1 : 2;
+      for (let i = -1; i <= 1; i++) {
+        const xx = clamp(lx + i, 0, rw - 1);
+        acc += src[(yy * rw + xx) * 4 + c] * wy * (i ? 1 : 2);
+      }
+    }
+    return acc / 16;
+  };
   for (let y = wy0; y < wy1; y++) {
     const dy = y + 0.5 - cy;
     for (let x = wx0; x < wx1; x++) {
       const dx = x + 0.5 - cx;
       const d = Math.hypot(dx, dy);
-      const o = (y - wy0) * ww + (x - wx0);
+      const o = ((y - wy0) * ww + (x - wx0)) * 4;
       const i = ((y - ry0) * rw + (x - rx0)) * 4;
+      rd[o + 3] = src[i + 3];
       const w = 1 - smoothstep(r, Rb, d);
-      wgt[o] = w;
-      if (w <= 0) { out[o * 3] = src[i]; out[o * 3 + 1] = src[i + 1]; out[o * 3 + 2] = src[i + 2]; continue; }
-      // Poisson kernel harmonic extension of boundary function f at (rho, phi)
+      if (w <= 0) { rd[o] = src[i]; rd[o + 1] = src[i + 1]; rd[o + 2] = src[i + 2]; continue; }
+      // Poisson-kernel harmonic extension of the boundary difference f at (rho, phi)
       const rho = Math.min(d, Rb * 0.985);
       const ux = d > 1e-9 ? dx / d : 1, uy = d > 1e-9 ? dy / d : 0;
       const num = R2 - rho * rho, rr = R2 + rho * rho, tR = 2 * Rb * rho;
@@ -205,35 +218,17 @@ function healOp(ctx, W, H, op) {
         const kk = num / (rr - tR * (cosK[k] * ux + sinK[k] * uy));
         c0 += kk * f[k * 3]; c1 += kk * f[k * 3 + 1]; c2 += kk * f[k * 3 + 2]; ws += kk;
       }
-      c0 /= ws; c1 /= ws; c2 /= ws;
-      let v0, v1, v2;
-      if (soff == null) { v0 = c0; v1 = c1; v2 = c2; }
-      else { const j = i + soff; v0 = src[j] + c0; v1 = src[j + 1] + c1; v2 = src[j + 2] + c2; }
-      out[o * 3] = src[i] + w * (v0 - src[i]);
-      out[o * 3 + 1] = src[i + 1] + w * (v1 - src[i + 1]);
-      out[o * 3 + 2] = src[i + 2] + w * (v2 - src[i + 2]);
-    }
-  }
-
-  // ----- light low-pass in the feather band (removes double-texture ghosting) -----
-  const res = ctx.createImageData(ww, wh);
-  const rd = res.data;
-  for (let y = 0; y < wh; y++) {
-    for (let x = 0; x < ww; x++) {
-      const o = y * ww + x;
-      const w = wgt[o];
-      const ro = o * 4, i = ((y + wy0 - ry0) * rw + (x + wx0 - rx0)) * 4;
-      rd[ro + 3] = src[i + 3];
-      const lp = w > 0 && w < 1 ? 0.6 * 4 * w * (1 - w) : 0;
-      if (lp <= 0.001 || x === 0 || y === 0 || x === ww - 1 || y === wh - 1) {
-        rd[ro] = out[o * 3]; rd[ro + 1] = out[o * 3 + 1]; rd[ro + 2] = out[o * 3 + 2];
-        continue;
-      }
+      const corr = [c0 / ws, c1 / ws, c2 / ws];
+      const lx = x - rx0, ly = y - ry0;
+      const norm = 1 / Math.sqrt(w * w + (1 - w) * (1 - w));
       for (let c = 0; c < 3; c++) {
-        const p = (q) => out[q * 3 + c];
-        const b = (4 * p(o) + 2 * (p(o - 1) + p(o + 1) + p(o - ww) + p(o + ww)) +
-          p(o - ww - 1) + p(o - ww + 1) + p(o + ww - 1) + p(o + ww + 1)) / 16;
-        rd[ro + c] = p(o) + lp * (b - p(o));
+        const tv = src[i + c];
+        if (soff == null) { rd[o + c] = tv + w * (corr[c] - tv); continue; }
+        const sv = src[i + soff + c];
+        const tl = low(lx, ly, c), sl = low(lx + bestOx, ly + bestOy, c);
+        const lo = tl + w * (sl + corr[c] - tl);
+        const hi = ((1 - w) * (tv - tl) + w * (sv - sl)) * norm;
+        rd[o + c] = lo + hi;
       }
     }
   }

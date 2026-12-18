@@ -1,6 +1,6 @@
 /* Sắc Lab service worker — offline support.
    Bump VERSION whenever shipped files change so clients pick up the new build. */
-const VERSION = 'saclab-v3';
+const VERSION = 'saclab-v4';
 
 const CORE = [
   './',
@@ -14,6 +14,8 @@ const CORE = [
   './js/crop.js',
   './js/raw.js',
   './js/raw-worker.js',
+  './js/exif.js',
+  './js/retouch.js',
   './vendor/libraw/libraw.js',
   './vendor/libraw/libraw.wasm',
   './icons/icon-180.png',

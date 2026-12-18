@@ -2,6 +2,7 @@ import { createEngine, DEFAULT_PARAMS } from './engine.js';
 import { LOOKS, LOOK_GROUPS, getLookLut, parseCube, applyLutToImageData } from './looks.js';
 import { Overlay } from './overlay.js';
 import { CropTool, bakeTransform } from './crop.js';
+import { RetouchTool, applyOp, applyOps, transformOps } from './retouch.js';
 
 const MAX_PIXELS = 16_000_000;
 const PREVIEW_MAX = 1800;
@@ -23,6 +24,7 @@ const I = {
   text: svg('<path d="M5 6V4h14v2M12 4v16M9 20h6"/>'),
   sticker: svg('<path d="M20 12.5V7a3 3 0 00-3-3H7a3 3 0 00-3 3v10a3 3 0 003 3h5.5z"/><path d="M20 12.5c-4 0-7.5 3.500-7.500 7.500"/><path d="M8.500 10h.01M14 10h.01"/><path d="M8.500 13.500c1 1 2.500 1.200 3.500.6"/>'),
   draw: svg('<path d="M4 20l1-4L16.500 4.500a2.100 2.100 0 013 3L8 19z"/><path d="M14.500 6.500l3 3"/>'),
+  beauty: svg('<path d="M12 3l1.600 4.400L18 9l-4.400 1.600L12 15l-1.600-4.400L6 9l4.400-1.600z"/><path d="M19 15l.700 1.800L21.500 17.500l-1.800.700L19 20l-.700-1.800L16.500 17.500l1.800-.700z"/>'),
   frame: svg('<rect x="3" y="3" width="18" height="18" rx="2"/><rect x="7" y="7" width="10" height="10" rx="1"/>'),
   none: svg('<circle cx="12" cy="12" r="9"/><path d="M5.600 5.600l12.800 12.800"/>'),
   plus: svg('<path d="M12 5v14M5 12h14"/>'),
@@ -44,7 +46,7 @@ const I = {
 
 /* ---------- Danh mục ---------- */
 const TABS = [
-  ['looks', 'Màu phim', I.looks], ['adjust', 'Chỉnh sửa', I.adjust], ['crop', 'Cắt xoay', I.crop],
+  ['looks', 'Màu phim', I.looks], ['adjust', 'Chỉnh sửa', I.adjust], ['crop', 'Cắt xoay', I.crop], ['beauty', 'Làm đẹp', I.beauty],
   ['text', 'Chữ', I.text], ['sticker', 'Nhãn dán', I.sticker], ['draw', 'Vẽ', I.draw], ['frame', 'Khung', I.frame],
 ];
 // [key, nhãn, min, max]
@@ -76,6 +78,7 @@ const newState = () => ({
   hsl: Array.from({ length: 8 }, () => [0, 0, 0]),
   frame: { size: 0, color: '#ffffff', square: false, mode: 'border', shotOn: true, info: { camera: '', lens: '', shot: '', date: '', place: '' } },
   geom: null,
+  retouch: [],
 });
 let state = newState();
 const ui = {
@@ -84,9 +87,11 @@ const ui = {
   textStyle: { color: '#ffffff', font: 'sans', weight: 700, stroke: null, bg: null, align: 'center' },
   brush: { type: 'pen', color: '#ffffff', size: 0.012, opacity: 1, eraser: false },
   save: { fmt: 'jpg95', size: 0 },
+  beautyMode: 'heal',
+  beautyBrush: { heal: { size: 0.02 }, smooth: { size: 0.05, strength: 0.6 } },
 };
 let original = null, work = null, preview = null;
-let engine, overlay, crop = null;
+let engine, overlay, retouch = null, crop = null;
 let comparing = false, hasImage = false;
 const customLooks = [];
 let history = [], hIndex = -1;
@@ -348,7 +353,7 @@ function animZoomAt(z, cx, cy) {
   let lastTap = null;
   const local = (e) => { const r = vp.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   const active = () => hasImage && !dom.frame.hidden && ui.tab !== 'crop' && dom.sheet.hidden;
-  const overlayMode = () => (ui.tab === 'draw' ? 'draw' : (ui.tab === 'text' || ui.tab === 'sticker') ? 'select' : 'idle');
+  const overlayMode = () => (ui.tab === 'draw' || ui.tab === 'beauty' ? 'draw' : (ui.tab === 'text' || ui.tab === 'sticker') ? 'select' : 'idle');
   const swallow = (e) => { e.stopPropagation(); if (e.cancelable) e.preventDefault(); };
 
   vp.addEventListener('pointerdown', (e) => {
@@ -485,12 +490,30 @@ function setWork(canvas) {
   engine.setSource(preview, pw, ph);
   engine.setSize(pw, ph);
   overlay.setImageSize(work.width, work.height);
+  if (retouch) retouch.setImageSize(work.width, work.height);
   layout();
   buildThumbs();
   renderNow();
 }
 function rebake() {
-  setWork(state.geom ? bakeTransform(original, state.geom, 1) : original);
+  let base;
+  if (state.geom) base = bakeTransform(original, state.geom, 1);
+  else if (state.retouch.length) { base = makeCanvas(original.width, original.height); base.getContext('2d').drawImage(original, 0, 0); }
+  else base = original;
+  if (state.retouch.length) applyOps(base, state.retouch);
+  setWork(base);
+}
+// Một thao tác làm đẹp mới: áp thẳng lên ảnh đang sửa rồi làm mới bản xem trước
+function addRetouch(op) {
+  if (!hasImage) return;
+  if (work === original) { const c = makeCanvas(work.width, work.height); c.getContext('2d').drawImage(work, 0, 0); work = c; }
+  applyOp(work, op);
+  state.retouch.push(op);
+  for (const pv of [preview, previewHi]) {
+    if (!pv) continue;
+    const c = pv.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(work, 0, 0, pv.width, pv.height);
+  }
+  useSource(); renderNow(); commit();
 }
 
 /* ---------- Ảnh thu nhỏ màu phim ---------- */
@@ -539,10 +562,11 @@ function commit() {
 let commitTimer;
 function commitSoon() { clearTimeout(commitTimer); commitTimer = setTimeout(commit, 350); }
 function restore(snap) {
-  const prevGeom = JSON.stringify(state.geom);
+  const prevGeom = JSON.stringify([state.geom, state.retouch]);
   const d = JSON.parse(snap);
   state = d.s;
-  if (JSON.stringify(state.geom) !== prevGeom) rebake();
+  if (!state.retouch) state.retouch = [];
+  if (JSON.stringify([state.geom, state.retouch]) !== prevGeom) rebake();
   overlay.setState(d.o);
   overlay.setImageSize(work.width, work.height);
   syncLook(); syncCurves(); layout(); render();
@@ -673,6 +697,7 @@ function applyCrop() {
   if (!crop || crop.isIdentity()) { toast('Chưa có thay đổi nào để áp dụng.'); return; }
   const t = crop.getTransform();
   state.geom = compose(t, state.geom);
+  if (state.retouch.length) state.retouch = transformOps(state.retouch, t.matrix);
   rebake();
   overlay.applyAffine(t.matrix, t.width, t.height);
   layout(); commit();
@@ -889,6 +914,25 @@ const panels = {
     p.append(slider({ label: 'Cỡ nét', min: 1, max: 100, value: Math.round(ui.brush.size * 1000), onInput: (v) => { ui.brush.size = v / 1000; overlay.setBrush({ ...ui.brush }); }, onChange: () => {} }));
   },
 
+  beauty(p) {
+    const m = ui.beautyMode, br = ui.beautyBrush[m];
+    const seg = el('<div class="seg"></div>');
+    for (const [k, name] of [['heal', 'Xoá mụn'], ['smooth', 'Làm mịn da']]) {
+      const b = el(`<button class="${m === k ? 'on' : ''}">${name}</button>`);
+      b.addEventListener('click', () => { ui.beautyMode = k; retouch.setMode(k); retouch.setBrush({ mode: k, ...ui.beautyBrush[k] }); renderPanel(); });
+      seg.append(b);
+    }
+    p.append(seg, gap());
+    const push = () => retouch.setBrush({ mode: m, ...br });
+    p.append(slider({ label: 'Cỡ cọ', min: 1, max: 100, value: Math.round(br.size / (m === 'heal' ? 0.08 : 0.15) * 100), onInput: (v) => { br.size = Math.max(0.004, v / 100 * (m === 'heal' ? 0.08 : 0.15)); push(); }, onChange: () => {} }));
+    if (m === 'smooth') p.append(slider({ label: 'Độ mạnh', min: 0, max: 100, value: Math.round(br.strength * 100), onInput: (v) => { br.strength = v / 100; push(); }, onChange: () => {} }));
+    const row = el('<div class="row"></div>');
+    const un = el('<button class="chip">Hoàn tác</button>');
+    un.addEventListener('click', undo);
+    row.append(un, el(`<span class="note" style="flex:1;padding:0">${m === 'heal' ? 'Chạm vào nốt mụn, vết thâm để xoá. Phóng to ảnh để chạm chính xác hơn.' : 'Tô lên vùng da sần, nếp nhăn. Chụm hai ngón để phóng to.'}</span>`));
+    p.append(gap(), row);
+  },
+
   frame(p) {
     const fr = state.frame;
     const seg = el('<div class="seg"></div>');
@@ -946,6 +990,7 @@ function setTab(tab) {
   if (ui.tab === 'crop' && tab !== 'crop') closeCrop();
   ui.tab = tab;
   for (const b of dom.tabs.children) b.classList.toggle('on', b.dataset.tab === tab);
+  if (retouch) { retouch.setMode(tab === 'beauty' ? ui.beautyMode : 'off'); if (tab === 'beauty') retouch.setBrush({ mode: ui.beautyMode, ...ui.beautyBrush[ui.beautyMode] }); }
   overlay.setMode(tab === 'draw' ? 'draw' : (tab === 'text' || tab === 'sticker') ? 'select' : 'idle');
   if (tab === 'draw') overlay.setBrush({ ...ui.brush });
   if (tab === 'crop') openCrop();
@@ -1153,6 +1198,7 @@ async function doExport() {
 /* ---------- Khởi động ---------- */
 function init() {
   try { engine = createEngine(dom.gl); } catch (e) { dom.empty.querySelector('p').textContent = e.message; return; }
+  retouch = new RetouchTool(dom.stage, { onOp: addRetouch });
   overlay = new Overlay(dom.stage, {
     onChange: () => { commitSoon(); },
     onSelect: () => { if (ui.tab === 'text' || ui.tab === 'sticker') renderPanel(); },
