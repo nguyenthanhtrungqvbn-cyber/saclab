@@ -1236,7 +1236,10 @@ function init() {
   }, true);
   $('#btnCompare').addEventListener('click', () => setSplit(ui.split == null ? 0.5 : null));
 
-  document.addEventListener('gesturestart', (e) => e.preventDefault());
+  // chặn Safari tự phóng to cả trang (chụm, chạm hai lần); app tự lo phóng to ảnh
+  for (const t of ['gesturestart', 'gesturechange', 'gestureend']) document.addEventListener(t, (e) => e.preventDefault(), { passive: false });
+  document.addEventListener('dblclick', (e) => e.preventDefault(), { passive: false });
+  dom.viewport.addEventListener('touchmove', (e) => { if (e.cancelable) e.preventDefault(); }, { passive: false });
   document.addEventListener('dragover', (e) => e.preventDefault());
   document.addEventListener('drop', (e) => { e.preventDefault(); const f = e.dataTransfer && e.dataTransfer.files[0]; if (f) (/\.cube$/i.test(f.name) ? importCube(f) : openFile(f)); });
 
