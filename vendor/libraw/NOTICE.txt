@@ -1,0 +1,5 @@
+﻿LibRaw WebAssembly builds vendored from the npm package "libraw-wasm" (https://github.com/ybouane/LibRaw-Wasm, ISC licence).
+  libraw.js / libraw.wasm        : libraw-wasm 1.6.0 dist/ (main engine; loaded by js/raw-worker.js)
+  legacy/worker.js / libraw.wasm : libraw-wasm 1.1.0 dist/ (non-shared-memory fallback engine; loaded by js/raw.js)
+Only change: the trailing sourceMappingURL comment was removed from the .js files.
+LibRaw itself (https://www.libraw.org) is licensed LGPL-2.1 / CDDL-1.0; Little CMS is MIT.

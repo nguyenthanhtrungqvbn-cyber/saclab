@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<title>Sắc Lab</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="theme-color" content="#0e0e10">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="32x32" href="icons/favicon-32.png">
+<link rel="icon" type="image/png" sizes="192x192" href="icons/icon-192.png">
+<link rel="apple-touch-icon" sizes="180x180" href="icons/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Sắc Lab">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div id="app">
+  <header class="topbar">
+    <button class="ib" id="btnOpen" aria-label="Mở ảnh"></button>
+    <button class="ib" id="btnUndo" aria-label="Hoàn tác" disabled></button>
+    <button class="ib" id="btnRedo" aria-label="Làm lại" disabled></button>
+    <div class="brand">SẮC<span>LAB</span></div>
+    <button class="ib" id="btnReset" aria-label="Đặt lại tất cả" disabled></button>
+    <button class="ib" id="btnCompare" aria-label="Giữ để xem ảnh gốc" disabled></button>
+    <button class="save" id="btnSave" disabled>Lưu</button>
+  </header>
+
+  <main id="viewport">
+    <div id="empty">
+      <img src="icons/icon-192.png" alt="" width="84" height="84">
+      <h1>Sắc Lab</h1>
+      <p>Chỉnh ảnh và áp màu phim ngay trên máy.<br>Ảnh của bạn không rời khỏi thiết bị.</p>
+      <button class="cta" id="btnPick">Chọn ảnh</button>
+      <button class="ghost" id="btnSample">Dùng ảnh mẫu</button>
+      <small>JPEG · PNG · HEIC · WebP<br>RAW: RAF · CR2 · CR3 · NEF · ARW · DNG · ORF · RW2<br>Muốn mở file RAW, hãy chọn từ app Tệp.</small>
+    </div>
+    <div id="frame" hidden><div id="stage"><canvas id="gl"></canvas></div></div>
+    <div id="cropHost" hidden></div>
+    <div id="badge" hidden>ẢNH GỐC</div>
+    <div id="toast" hidden></div>
+    <div id="busy" hidden><div class="spin"></div><span id="busyText">Đang xử lý…</span></div>
+  </main>
+
+  <section id="panel" hidden></section>
+  <nav id="tabs" hidden></nav>
+</div>
+
+<div id="sheet" hidden>
+  <div class="sheet-card" id="sheetCard"></div>
+</div>
+
+<input type="file" id="fileInput" hidden
+  accept="image/*,.raf,.cr2,.cr3,.nef,.nrw,.arw,.srf,.sr2,.dng,.orf,.rw2,.pef,.srw,.3fr,.erf,.kdc,.mrw,.x3f,.iiq">
+<input type="file" id="cubeInput" hidden accept=".cube,text/plain">
+
+<script type="module" src="js/app.js"></script>
+</body>
+</html>
