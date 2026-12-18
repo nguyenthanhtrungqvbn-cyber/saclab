@@ -185,13 +185,170 @@ function layout() {
   fs.left = pad + (vw - f.W * s) / 2 + 'px'; fs.top = pad + (vh - f.H * s) / 2 + 'px';
   fs.background = (f.W > w || f.H > h) ? state.frame.color : 'transparent';
   ss.left = f.x * s + 'px'; ss.top = f.y * s + 'px'; ss.width = w * s + 'px'; ss.height = h * s + 'px';
+  view.fx = pad + (vw - f.W * s) / 2; view.fy = pad + (vh - f.H * s) / 2;
+  view.W = f.W * s; view.H = f.H * s;
+  applyView();
   overlay.redraw();
 }
 new ResizeObserver(layout).observe(dom.viewport);
 
+/* ---------- Phóng to / kéo ảnh ---------- */
+const ZMAX = 6, HI_AT = 1.6;
+const view = { z: 1, tx: 0, ty: 0, fx: 0, fy: 0, W: 1, H: 1 };
+let previewHi = null, hiActive = false;
+function clampView() {
+  if (view.z <= 1.001) { view.z = 1; view.tx = 0; view.ty = 0; return; }
+  const vw = dom.viewport.clientWidth, vh = dom.viewport.clientHeight;
+  const sw = view.W * view.z, sh = view.H * view.z;
+  const fit = (t, f, s, v) => {
+    if (s <= v) return (v - s) / 2 - f;                // nhỏ hơn khung: căn giữa
+    return Math.min(-f, Math.max(v - s - f, t));          // lớn hơn: không để hở mép
+  };
+  view.tx = fit(view.tx, view.fx, sw, vw);
+  view.ty = fit(view.ty, view.fy, sh, vh);
+}
+function applyView() {
+  clampView();
+  dom.frame.style.transformOrigin = '0 0';
+  dom.frame.style.transform = view.z === 1 ? '' : `translate(${view.tx}px,${view.ty}px) scale(${view.z})`;
+  if (overlay && overlay.setResolutionScale) overlay.setResolutionScale(Math.min(4, view.z));
+  syncHiRes();
+}
+function syncHiRes() {
+  if (!hasImage) return;
+  const want = view.z >= HI_AT && Math.max(work.width, work.height) > PREVIEW_MAX;
+  if (want === hiActive) return;
+  hiActive = want;
+  if (want && !previewHi) {
+    const k = Math.min(1, 4096 / Math.max(work.width, work.height), engine.maxTextureSize / Math.max(work.width, work.height));
+    previewHi = makeCanvas(Math.round(work.width * k), Math.round(work.height * k));
+    const c = previewHi.getContext('2d'); c.imageSmoothingQuality = 'high'; c.drawImage(work, 0, 0, previewHi.width, previewHi.height);
+  }
+  useSource();
+  renderNow();
+}
+function useSource() {
+  const src = hiActive && previewHi ? previewHi : preview;
+  engine.setSource(src, src.width, src.height);
+  engine.setSize(src.width, src.height);
+}
+function zoomAt(z, cx, cy) {
+  // giữ nguyên điểm ảnh đang nằm dưới (cx, cy) (toạ độ trong viewport)
+  z = Math.min(ZMAX, Math.max(1, z));
+  const qx = (cx - view.fx - view.tx) / view.z, qy = (cy - view.fy - view.ty) / view.z;
+  view.z = z;
+  view.tx = cx - view.fx - z * qx; view.ty = cy - view.fy - z * qy;
+  applyView();
+}
+function resetView(animate) {
+  if (animate) { dom.frame.style.transition = 'transform .22s ease'; setTimeout(() => { dom.frame.style.transition = ''; }, 260); }
+  view.z = 1; view.tx = 0; view.ty = 0; applyView();
+}
+function animZoomAt(z, cx, cy) {
+  dom.frame.style.transition = 'transform .22s ease';
+  setTimeout(() => { dom.frame.style.transition = ''; }, 260);
+  zoomAt(z, cx, cy);
+}
+(function viewGestures() {
+  const vp = dom.viewport;
+  const ptrs = new Map();
+  let g = null;              // { type:'pinch'|'pan', ... }
+  let lastTap = null;
+  const local = (e) => { const r = vp.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
+  const active = () => hasImage && !dom.frame.hidden && ui.tab !== 'crop' && dom.sheet.hidden;
+  const overlayMode = () => (ui.tab === 'draw' ? 'draw' : (ui.tab === 'text' || ui.tab === 'sticker') ? 'select' : 'idle');
+  const swallow = (e) => { e.stopPropagation(); if (e.cancelable) e.preventDefault(); };
+
+  vp.addEventListener('pointerdown', (e) => {
+    if (!active() || !dom.frame.contains(e.target) && e.target !== vp) return;
+    const p = local(e);
+    ptrs.set(e.pointerId, { ...p, t: performance.now(), sx: p.x, sy: p.y });
+    const mode = overlayMode();
+    if (ptrs.size === 2) {
+      // hai ngón: phóng to ảnh, trừ khi đang chọn chữ/nhãn dán (khi đó hai ngón dùng để chỉnh vật thể)
+      if (mode === 'select' && overlay.getSelected()) { g = null; return; }
+      overlay.cancelGesture();
+      const [a, b] = [...ptrs.values()];
+      g = { type: 'pinch', d0: Math.hypot(b.x - a.x, b.y - a.y) || 1, z0: view.z, mx0: (a.x + b.x) / 2, my0: (a.y + b.y) / 2, tx0: view.tx, ty0: view.ty };
+      lastTap = null;
+      swallow(e);
+      return;
+    }
+    if (ptrs.size === 1) {
+      // chạm hai lần: phóng to đúng chỗ chạm / về vừa màn hình
+      const now = performance.now();
+      if (mode !== 'draw' && lastTap && now - lastTap.t < 320 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 30) {
+        lastTap = null;
+        overlay.cancelGesture();
+        if (view.z > 1.05) resetView(true); else animZoomAt(2.5, p.x, p.y);
+        g = { type: 'done' };
+        swallow(e);
+        return;
+      }
+      if (mode === 'idle' && view.z > 1) {
+        g = { type: 'pan', x0: p.x, y0: p.y, tx0: view.tx, ty0: view.ty };
+        swallow(e);
+      } else g = null;
+    }
+  }, { capture: true });
+
+  vp.addEventListener('pointermove', (e) => {
+    if (!ptrs.has(e.pointerId)) return;
+    const p = local(e);
+    const rec = ptrs.get(e.pointerId);
+    rec.x = p.x; rec.y = p.y;
+    if (!g) return;
+    if (g.type === 'pinch' && ptrs.size >= 2) {
+      const [a, b] = [...ptrs.values()];
+      const d = Math.hypot(b.x - a.x, b.y - a.y) || 1;
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      const z = Math.min(ZMAX, Math.max(1, g.z0 * d / g.d0));
+      const qx = (g.mx0 - view.fx - g.tx0) / g.z0, qy = (g.my0 - view.fy - g.ty0) / g.z0;
+      view.z = z; view.tx = mx - view.fx - z * qx; view.ty = my - view.fy - z * qy;
+      applyView();
+      swallow(e);
+    } else if (g.type === 'pan') {
+      view.tx = g.tx0 + p.x - g.x0; view.ty = g.ty0 + p.y - g.y0;
+      applyView();
+      swallow(e);
+    } else if (g.type === 'done') swallow(e);
+  }, { capture: true });
+
+  const end = (e) => {
+    if (!ptrs.has(e.pointerId)) return;
+    const rec = ptrs.get(e.pointerId);
+    ptrs.delete(e.pointerId);
+    const took = !!g;
+    if (g && g.type === 'pinch' && ptrs.size === 1 && overlayMode() === 'idle' && view.z > 1) {
+      const [r] = [...ptrs.values()];
+      g = { type: 'pan', x0: r.x, y0: r.y, tx0: view.tx, ty0: view.ty };
+    } else if (ptrs.size === 0) {
+      const quick = performance.now() - rec.t < 250 && Math.hypot(rec.x - rec.sx, rec.y - rec.sy) < 10;
+      if (!took || (g && g.type === 'pan' && quick)) lastTap = quick ? { t: performance.now(), x: rec.x, y: rec.y } : null;
+      else lastTap = null;
+      if (g && g.type === 'pinch' && view.z < 1.05) resetView(true);
+      g = null;
+    }
+    if (took) swallow(e);
+  };
+  vp.addEventListener('pointerup', end, { capture: true });
+  vp.addEventListener('pointercancel', end, { capture: true });
+
+  // máy tính: lăn chuột để phóng to
+  vp.addEventListener('wheel', (e) => {
+    if (!active()) return;
+    e.preventDefault();
+    const p = local(e);
+    zoomAt(view.z * Math.exp(-e.deltaY * 0.0022), p.x, p.y);
+  }, { passive: false });
+  vp.addEventListener('dblclick', (e) => e.preventDefault());
+})();
+
 function setWork(canvas) {
   if (work && work !== original && work !== canvas) freeCanvas(work);
   work = canvas;
+  freeCanvas(previewHi); previewHi = null; hiActive = false;
+  view.z = 1; view.tx = 0; view.ty = 0;
   const k = Math.min(1, PREVIEW_MAX / Math.max(work.width, work.height), engine.maxTextureSize / Math.max(work.width, work.height));
   const pw = Math.max(1, Math.round(work.width * k)), ph = Math.max(1, Math.round(work.height * k));
   freeCanvas(preview);
@@ -370,6 +527,7 @@ function openCrop() {
   renderNow();
   const snap = makeCanvas(engine.canvas.width, engine.canvas.height);
   snap.getContext('2d').drawImage(engine.canvas, 0, 0);
+  resetView(false);
   dom.frame.hidden = true; dom.cropHost.hidden = false;
   crop = new CropTool({ onChange: (info) => { const o = $('#cropInfo'); if (o && info) o.textContent = `${info.width} × ${info.height}`;
     const a = $('#angleSl input');
@@ -460,8 +618,18 @@ const panels = {
       $('button', del).addEventListener('click', () => removeCustom(state.lookId));
       p.append(del);
     }
-    const on = $('.look.on', list);
-    if (on) requestAnimationFrame(() => on.scrollIntoView({ inline: 'center', block: 'nearest' }));
+    // Giữ nguyên vị trí cuộn khi chọn màu; chỉ tự cuộn tới màu đang chọn khi mới mở nhóm và nó đang khuất.
+    const keep = ui.lookScroll && ui.lookScroll.group === ui.lookGroup ? ui.lookScroll.x : null;
+    list.addEventListener('scroll', () => { ui.lookScroll = { group: ui.lookGroup, x: list.scrollLeft }; }, { passive: true });
+    if (keep != null) list.scrollLeft = keep;
+    requestAnimationFrame(() => {
+      if (keep != null) { list.scrollLeft = keep; return; }
+      const on = $('.look.on', list);
+      if (!on) return;
+      const l = on.offsetLeft, r = l + on.offsetWidth;
+      if (l < list.scrollLeft || r > list.scrollLeft + list.clientWidth) list.scrollLeft = l - (list.clientWidth - on.offsetWidth) / 2;
+      ui.lookScroll = { group: ui.lookGroup, x: list.scrollLeft };
+    });
   },
 
   adjust(p) {
@@ -767,7 +935,7 @@ async function exportImage(fmt, maxSide) {
     ctx.drawImage(engine.canvas, ox, oy);
     if (!overlay.isEmpty()) { if (overlay.whenReady) await overlay.whenReady(); ctx.save(); ctx.translate(ox, oy); overlay.renderTo(ctx, w, h); ctx.restore(); }
   } finally {
-    engine.setSource(preview, preview.width, preview.height); engine.setSize(preview.width, preview.height); renderNow();
+    useSource(); renderNow();
     freeCanvas(tmp);
   }
   const type = fmt === 'png' ? 'image/png' : 'image/jpeg';

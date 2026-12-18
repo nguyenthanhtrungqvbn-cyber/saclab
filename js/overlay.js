@@ -470,6 +470,19 @@ export class Overlay {
     return Promise.all(ps).then(() => undefined);
   }
 
+  /** Abort any gesture/stroke in progress without committing it (host takes over the touch, e.g. view zoom). */
+  cancelGesture() {
+    for (const id of this._ptrs.keys()) { try { this.canvas.releasePointerCapture(id); } catch (_) { /* ignore */ } }
+    this._ptrs.clear();
+    this._live = null;
+    if (this._g && this._g.item0 && this._g.changed) {
+      const sel = this._sel();
+      if (sel) Object.assign(sel, this._g.item0);
+    }
+    this._g = null;
+    this._requestDraw();
+  }
+
   /** Optional hint: multiply the backing resolution when an ancestor zooms the stage via CSS transform. */
   setResolutionScale(z) {
     this._resScale = clamp(+z || 1, 0.25, 4);

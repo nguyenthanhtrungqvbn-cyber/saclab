@@ -81,7 +81,7 @@ input, textarea { font: inherit; }
 /* Bảng điều khiển */
 #panel { flex: none; background: var(--panel); border-top: 1px solid var(--line); padding: 10px 0 8px; }
 .row { display: flex; align-items: center; gap: 8px; padding: 0 14px; }
-.scroll { display: flex; gap: 8px; overflow-x: auto; padding: 2px 14px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+.scroll { position: relative; display: flex; gap: 8px; overflow-x: auto; padding: 2px 14px; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
 .scroll::-webkit-scrollbar { display: none; }
 .gap { height: 10px; }
 
