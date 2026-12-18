@@ -849,6 +849,9 @@ const panels = {
     }
     p.append(seg, gap());
     if (ui.adjMode === 'basic') {
+      const auto = el('<div class="row"><button class="chip solid">✨ Tự động</button><span class="note" style="flex:1;padding:0">Tự đặt sáng, tương phản, màu; chỉnh tay tiếp được.</span></div>');
+      $('button', auto).addEventListener('click', autoAdjust);
+      p.append(auto, gap());
       const a = ADJ.find((x) => x[0] === ui.adjKey);
       p.append(slider({ label: a[1], min: a[2], max: a[3], value: Math.round(state.params[a[0]] * 100), onInput: (v) => { state.params[a[0]] = v / 100; render(); markDirty(); } }));
       const list = el('<div class="scroll" id="adjList"></div>');
@@ -1063,6 +1066,51 @@ const panels = {
     p.append(row);
   },
 };
+// Tự động chỉnh: phân tích biểu đồ sáng và cân bằng màu của ảnh gốc (chưa chỉnh)
+function autoAdjust() {
+  if (!hasImage) return;
+  const S = 256, k = Math.min(1, S / Math.max(preview.width, preview.height));
+  const w = Math.max(1, Math.round(preview.width * k)), h = Math.max(1, Math.round(preview.height * k));
+  const c = makeCanvas(w, h), x = c.getContext('2d');
+  x.drawImage(preview, 0, 0, w, h);
+  const d = x.getImageData(0, 0, w, h).data;
+  const hist = new Uint32Array(256);
+  let n = 0, sr = 0, sg = 0, sb = 0, mn = 0, satSum = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2];
+    const L = Math.round(0.2126 * r + 0.7152 * g + 0.0722 * b);
+    hist[L]++; n++;
+    const mx = Math.max(r, g, b), lo = Math.min(r, g, b);
+    satSum += mx ? (mx - lo) / mx : 0;
+    if (L > 40 && L < 220 && (mx - lo) < 90) { sr += r; sg += g; sb += b; mn++; } // điểm trung tính để đo ám màu
+  }
+  const pct = (q) => { let acc = 0; for (let i = 0; i < 256; i++) { acc += hist[i]; if (acc >= q * n) return i / 255; } return 1; };
+  const p1 = pct(0.01), p5 = pct(0.05), p50 = pct(0.5), p95 = pct(0.95), p99 = pct(0.99);
+  const cl = (v, a, b) => Math.max(a, Math.min(b, v));
+  const P = state.params;
+  // phơi sáng: đưa trung vị về khoảng 0.46
+  const medLin = Math.pow(Math.max(p50, 0.02), 2.2), tgt = Math.pow(0.46, 2.2);
+  P.exposure = cl(Math.log2(tgt / medLin) / 2 * 0.6, -0.6, 0.6);
+  // tương phản theo độ trải của biểu đồ
+  P.contrast = cl((0.82 - (p99 - p1)) * 0.9, -0.15, 0.35);
+  P.highlights = p99 > 0.96 ? cl(-(p95 - 0.8) * 1.6, -0.45, 0) : 0;
+  P.shadows = p5 < 0.08 ? cl((0.12 - p5) * 3, 0, 0.4) : 0;
+  P.whites = p99 < 0.9 ? cl((0.95 - p99) * 1.5 * (1 - Math.min(1, Math.abs(P.exposure) * 2)), 0, 0.3) : 0;
+  if (P.exposure > 0.2) P.highlights = Math.min(P.highlights, -P.exposure * 0.5);
+  P.blacks = p1 > 0.06 ? cl(-(p1 - 0.03) * 2.5, -0.3, 0) : 0;
+  // cân bằng trắng nhẹ (giữ lại một phần không khí ảnh)
+  if (mn > n * 0.05) {
+    const r = sr / mn, g = sg / mn, b = sb / mn, m = (r + g + b) / 3;
+    P.temp = cl((b - r) / m * 1.6 * 0.6, -0.35, 0.35);
+    P.tint = cl((g - (r + b) / 2) / m * 2.5 * 0.6, -0.3, 0.3);
+  } else { P.temp = 0; P.tint = 0; }
+  const sat = satSum / n;
+  P.vib = sat < 0.3 ? cl((0.3 - sat) * 1.4, 0, 0.35) : 0;
+  P.sat = 0;
+  for (const key of ['exposure', 'contrast', 'highlights', 'shadows', 'whites', 'blacks', 'temp', 'tint', 'vib']) P[key] = Math.round(P[key] * 100) / 100;
+  render(); commit(); renderPanel();
+  toast('Đã tự chỉnh. Chạm vào từng thông số để chỉnh thêm.');
+}
 function markDirty() {
   const b = $(`#adjList .tool[data-k="${ui.adjKey}"]`);
   if (b) b.classList.toggle('dirty', !!state.params[ui.adjKey]);
