@@ -5,7 +5,7 @@ import { CropTool, bakeTransform } from './crop.js';
 import { FACE_PARAMS, AUTO_BEAUTY, isNeutral, applyFace } from './reshape.js';
 import { DECOR_GROUPS, DECORS, decorGeom, drawDecorUnder, drawDecorOver, applyClip, decorThumb } from './decor.js';
 import { LIGHTS, drawLight, lightThumb } from './light.js';
-import { RetouchTool, applyOp, applyOps, transformOps } from './retouch.js';
+import { RetouchTool, applyOp, applyOps, transformOps, stretchBand, unstretchY } from './retouch.js';
 import { BG_FILLS, applyBg, paintFill } from './segment.js';
 import { MAKEUP_PARTS, MAKEUP_LOOKS, makeupOn, applyMakeup } from './makeup.js';
 
@@ -57,13 +57,13 @@ const I = {
 const TABS = [
   ['looks', 'Màu phim', I.looks, ['looks']],
   ['edit', 'Chỉnh sửa', I.adjust, ['adjust', 'light', 'crop', 'erase']],
-  ['beauty', 'Làm đẹp', I.beauty, ['beauty']],
+  ['beauty', 'Làm đẹp', I.beauty, ['beauty', 'body']],
   ['blur', 'Phông & mờ', I.blur, ['blur']],
   ['deco', 'Chữ & vẽ', I.text, ['text', 'sticker', 'draw']],
   ['frame', 'Khung', I.frame, ['frame']],
   ['collage', 'Ghép ảnh', I.collage, null],
 ];
-const SUB_NAMES = { adjust: 'Chỉnh màu', light: 'Ánh sáng', crop: 'Cắt xoay', erase: 'Xoá vật thể', text: 'Chữ', sticker: 'Nhãn dán', draw: 'Vẽ' };
+const SUB_NAMES = { adjust: 'Chỉnh màu', light: 'Ánh sáng', crop: 'Cắt xoay', beauty: 'Mặt & da', body: 'Dáng người', erase: 'Xoá vật thể', text: 'Chữ', sticker: 'Nhãn dán', draw: 'Vẽ' };
 const groupOf = (tab) => TABS.find((t) => t[3] && t[3].includes(tab));
 // [key, nhãn, min, max]
 const ADJ = [
@@ -99,6 +99,7 @@ const newState = () => ({
   face: null,
   bg: null, // { mode:'blur'|'fill', amt, fill }
   makeup: null,
+  body: null, // { y0, y1, k } kéo dài chân (tỉ lệ theo ảnh trước khi kéo)
 });
 let state = newState();
 const ui = {
@@ -112,6 +113,8 @@ const ui = {
   blurMode: 'bokeh',
   faceKey: 'slim',
   mkPart: 'lip',
+  bodyMode: 'legs',
+  warpBrush: { size: 0.08 },
   lastSub: {},
   blurBrush: { mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 }, maskAdd: { size: 0.03 }, maskErase: { size: 0.03 } },
   eraseBrush: { size: 0.04 },
@@ -572,7 +575,7 @@ function animZoomAt(z, cx, cy) {
   let lastTap = null;
   const local = (e) => { const r = vp.getBoundingClientRect(); return { x: e.clientX - r.left, y: e.clientY - r.top }; };
   const active = () => hasImage && !dom.frame.hidden && ui.tab !== 'crop' && dom.sheet.hidden;
-  const overlayMode = () => (ui.tab === 'draw' || ui.tab === 'beauty' || ui.tab === 'blur' || ui.tab === 'erase' || ui.tab === 'light' ? 'draw' : (ui.tab === 'text' || ui.tab === 'sticker') ? 'select' : 'idle');
+  const overlayMode = () => (ui.tab === 'draw' || ui.tab === 'beauty' || ui.tab === 'blur' || ui.tab === 'erase' || ui.tab === 'body' || ui.tab === 'light' ? 'draw' : (ui.tab === 'text' || ui.tab === 'sticker') ? 'select' : 'idle');
   const swallow = (e) => { e.stopPropagation(); if (e.cancelable) e.preventDefault(); };
 
   vp.addEventListener('pointerdown', (e) => {
@@ -707,7 +710,7 @@ function setSplit(v) {
 })();
 
 function setWork(canvas) {
-  if (work && work !== original && work !== canvas && work !== base) freeCanvas(work);
+  if (work && work !== original && work !== canvas && work !== base && work !== preStretch && work !== cutSrc) freeCanvas(work);
   work = canvas;
   freeCanvas(previewHi); previewHi = null; hiActive = false;
   view.z = 1; view.tx = 0; view.ty = 0;
@@ -742,8 +745,18 @@ function rebake() {
 }
 // Đổi ảnh đang sửa mà không đặt lại khung nhìn
 function replaceWork(c) {
-  if (work && work !== original && work !== base && work !== c) freeCanvas(work);
+  if (work && work !== original && work !== base && work !== c && work !== preStretch && work !== cutSrc) freeCanvas(work);
+  const resized = !work || work.width !== c.width || work.height !== c.height;
   work = c;
+  if (resized) {
+    // kích thước đổi (kéo chân): dựng lại bản xem trước, giữ nguyên khung nhìn
+    const k = Math.min(1, PREVIEW_MAX / Math.max(work.width, work.height), engine.maxTextureSize / Math.max(work.width, work.height));
+    freeCanvas(preview); preview = makeCanvas(Math.max(1, Math.round(work.width * k)), Math.max(1, Math.round(work.height * k)));
+    freeCanvas(previewHi); previewHi = null; hiActive = false; previewBase = null;
+    overlay.setImageSize(work.width, work.height);
+    if (retouch) retouch.setImageSize(work.width, work.height);
+    layout();
+  }
   for (const pv of [preview, previewHi]) {
     if (!pv) continue;
     const x = pv.getContext('2d'); x.imageSmoothingQuality = 'high'; x.drawImage(work, 0, 0, pv.width, pv.height);
@@ -778,7 +791,32 @@ function layers(b) {
     if (state.bg.mode === 'fill' && state.bg.fill === 'cut') cutSrc = w; else if (w !== b) freeCanvas(w);
     w = o;
   }
+  if (preOwned && preStretch && preStretch !== w && preStretch !== work) freeCanvas(preStretch);
+  preStretch = w; preOwned = w !== b;
+  if (bodyOn()) {
+    const B = state.body;
+    if (cutSrc) { const cs = stretchBand(cutSrc, B.y0, B.y1, B.k); if (cutSrc !== b) freeCanvas(cutSrc); cutSrc = cs; }
+    w = stretchBand(w, B.y0, B.y1, B.k);
+  }
   return w;
+}
+let preStretch = null, preOwned = false; // ảnh trước khi kéo chân (để kéo lại nhanh khi kéo thanh trượt)
+const bodyOn = () => !!(state.body && state.body.k > 0.001);
+function restretch() {
+  const src = preStretch || base;
+  if (!src) return;
+  replaceWork(bodyOn() ? stretchBand(src, state.body.y0, state.body.y1, state.body.k) : src);
+  syncLegLines();
+}
+// đổi toạ độ thao tác từ ảnh đang hiển thị (đã kéo chân) về ảnh nền
+function unstretchOp(op) {
+  if (!bodyOn()) return op;
+  const B = state.body, H = (base || work).height, f = (y) => unstretchY(y, H, B.y0, B.y1, B.k);
+  const o = { ...op };
+  if (o.pts) o.pts = o.pts.map((v, i) => (i % 2 ? f(v) : v));
+  if (o.type === 'warp') { const y2 = f(o.y + o.dy); o.y = f(o.y); o.dy = y2 - o.y; }
+  else if (o.y != null) o.y = f(o.y);
+  return o;
 }
 
 /* ---------- Tách người khỏi nền bằng AI ---------- */
@@ -898,7 +936,8 @@ function previewFace() {
     let out = faceOn() && faceReady() ? applyFace(previewBase, F.scaleFaces(faceInfo.faces, k), state.face) : previewBase;
     if (makeupOn(state.makeup) && faceReady()) { const m = applyMakeup(out, F.scaleFaces(faceInfo.faces, k), state.makeup); if (out !== previewBase) freeCanvas(out); out = m; }
     if (bgOn() && bgReady()) { const o2 = applyBg(out, curMask(), state.bg); if (out !== previewBase) freeCanvas(out); out = o2; }
-    preview.getContext('2d').drawImage(out, 0, 0);
+    if (bodyOn()) { const o3 = stretchBand(out, state.body.y0, state.body.y1, state.body.k); if (out !== previewBase) freeCanvas(out); out = o3; }
+    { const px = preview.getContext('2d'); px.imageSmoothingQuality = 'high'; px.drawImage(out, 0, 0, preview.width, preview.height); }
     if (out !== previewBase) freeCanvas(out);
     hiActive = false;
     engine.setSource(preview, preview.width, preview.height); engine.setSize(preview.width, preview.height); syncLight();
@@ -966,14 +1005,15 @@ function commit() {
 let commitTimer;
 function commitSoon() { clearTimeout(commitTimer); commitTimer = setTimeout(commit, 350); }
 function restore(snap) {
-  const prevGeom = JSON.stringify([state.geom, state.retouch, state.face, state.bg, state.makeup]);
+  const prevGeom = JSON.stringify([state.geom, state.retouch, state.face, state.bg, state.makeup, state.body]);
   const d = JSON.parse(snap);
   state = d.s;
   if (!state.retouch) state.retouch = [];
   if (state.face === undefined) state.face = null;
   if (state.bg === undefined) state.bg = null;
   if (state.makeup === undefined) state.makeup = null;
-  if (JSON.stringify([state.geom, state.retouch, state.face, state.bg, state.makeup]) !== prevGeom) { previewBase = null; rebake(); }
+  if (state.body === undefined) state.body = null;
+  if (JSON.stringify([state.geom, state.retouch, state.face, state.bg, state.makeup, state.body]) !== prevGeom) { previewBase = null; rebake(); }
   overlay.setState(d.o);
   overlay.setImageSize(work.width, work.height);
   if (!state.light) state.light = { id: null, amt: 0.7, x: 0.75, y: 0.25 };
@@ -1096,7 +1136,7 @@ function startWith(canvas, info) {
   hasImage = true;
   state = newState();
   faceInfo = { key: null, faces: null }; previewBase = null; base = null;
-  maskInfo = { key: null, mask: null }; cutSrc = null;
+  maskInfo = { key: null, mask: null }; cutSrc = null; preStretch = null; preOwned = false;
   ui.exifFound = !!(info && (info.camera || info.shot || info.date));
   if (info) Object.assign(state.frame.info, info);
   if (!state.frame.info.camera && /iPhone/.test(navigator.userAgent)) state.frame.info.camera = 'iPhone';
@@ -1523,6 +1563,32 @@ const panels = {
     p.append(gap(), row);
   },
 
+  body(p) {
+    const seg = el('<div class="seg"></div>');
+    for (const [k, name] of [['legs', 'Chân dài'], ['warp', 'Thon gọn (cọ đẩy)']]) {
+      const b = el(`<button class="${ui.bodyMode === k ? 'on' : ''}">${name}</button>`);
+      b.addEventListener('click', () => { ui.bodyMode = k; syncBrushTool(); syncLegLines(); renderPanel(); });
+      seg.append(b);
+    }
+    p.append(seg, gap());
+    if (ui.bodyMode === 'legs') {
+      const B = state.body || { y0: 0.55, y1: 0.95, k: 0 };
+      p.append(slider({
+        label: 'Kéo dài', min: 0, max: 30, value: Math.round(B.k * 100),
+        onInput: (v) => { state.body = { ...(state.body || B), k: v / 100 }; if (!legRaf) legRaf = requestAnimationFrame(() => { legRaf = 0; restretch(); }); },
+        onChange: () => { commit(); },
+      }));
+      p.append(el('<div class="note">Kéo hai đường vàng trên ảnh để chọn vùng chân (từ hông tới mắt cá), rồi kéo thanh trượt. Ảnh sẽ cao hơn một chút.</div>'));
+    } else {
+      const br = ui.warpBrush;
+      p.append(slider({ label: 'Cỡ cọ', min: 1, max: 100, value: Math.round(br.size / 0.25 * 100), onInput: (v) => { br.size = Math.max(0.01, v / 100 * 0.25); retouch.setBrush({ mode: 'warp', ...br }); }, onChange: () => {} }));
+      const row = el('<div class="row"></div>');
+      const un = el('<button class="chip">Hoàn tác</button>'); un.addEventListener('click', undo);
+      row.append(un, el('<span class="note" style="flex:1;padding:0">Đặt cọ ở mép eo, tay, đùi rồi đẩy nhẹ vào trong. Đẩy nhiều lần ngắn cho tự nhiên.</span>'));
+      p.append(gap(), row);
+    }
+  },
+
   erase(p) {
     const br = ui.eraseBrush;
     p.append(slider({ label: 'Cỡ cọ', min: 1, max: 100, value: Math.round(br.size / 0.15 * 100), onInput: (v) => { br.size = Math.max(0.006, v / 100 * 0.15); retouch.setBrush({ mode: 'remove', ...br }); }, onChange: () => {} }));
@@ -1763,6 +1829,33 @@ function renderPanel() {
 }
 function renderPanelKeepCrop() { renderPanel(); }
 
+let legRaf = 0;
+const legEls = [0, 1].map((i) => { const e = el(`<div class="legline" hidden><span>${i ? 'Cuối chân' : 'Hông'}</span></div>`); dom.stage.append(e); return e; });
+function syncLegLines() {
+  const on = hasImage && ui.tab === 'body' && ui.bodyMode === 'legs';
+  for (const e of legEls) e.hidden = !on;
+  if (!on) return;
+  const B = state.body || { y0: 0.55, y1: 0.95, k: 0 }, H = (base || work).height, a = B.y0 * H, b = B.y1 * H, add = (b - a) * B.k, Hw = work.height;
+  legEls[0].style.top = (a / Hw * 100) + '%';
+  legEls[1].style.top = ((b + add) / Hw * 100) + '%';
+}
+(function legDrag() {
+  let drag = null;
+  legEls.forEach((e, i) => e.addEventListener('pointerdown', (ev) => { ev.preventDefault(); ev.stopPropagation(); drag = { i, id: ev.pointerId }; }));
+  window.addEventListener('pointermove', (ev) => {
+    if (!drag || ev.pointerId !== drag.id) return;
+    ev.preventDefault();
+    const r = dom.stage.getBoundingClientRect();
+    const yw = Math.min(1, Math.max(0, (ev.clientY - r.top) / r.height)) * work.height;
+    const B = { ...(state.body || { y0: 0.55, y1: 0.95, k: 0 }) }, H = (base || work).height;
+    const yb = Math.min(1, Math.max(0, (bodyOn() ? unstretchY(yw, H, B.y0, B.y1, B.k) : yw) / H));
+    if (drag.i === 0) B.y0 = Math.min(yb, B.y1 - 0.05); else B.y1 = Math.max(yb, B.y0 + 0.05);
+    state.body = B;
+    if (!legRaf) legRaf = requestAnimationFrame(() => { legRaf = 0; if (bodyOn()) restretch(); else syncLegLines(); });
+  }, { capture: true });
+  const up = (ev) => { if (drag && ev.pointerId === drag.id) { drag = null; commit(); } };
+  window.addEventListener('pointerup', up, { capture: true }); window.addEventListener('pointercancel', up, { capture: true });
+})();
 function syncBrushTool() {
   if (!retouch) return;
   const t = ui.tab;
@@ -1771,6 +1864,7 @@ function syncBrushTool() {
   else if (t === 'blur' && (ui.blurMode === 'mosaic' || ui.blurMode === 'blur')) { bm = ui.blurMode; br = ui.blurBrush[bm]; }
   else if (t === 'blur' && ui.maskBrush && bgOn()) { bm = ui.maskBrush; br = ui.blurBrush[bm]; }
   else if (t === 'erase') { bm = 'remove'; br = ui.eraseBrush; }
+  else if (t === 'body' && ui.bodyMode === 'warp') { bm = 'warp'; br = ui.warpBrush; }
   retouch.setMode(bm);
   if (bm !== 'off') retouch.setBrush({ mode: bm, ...br });
 }
@@ -1780,7 +1874,7 @@ function setTab(tab) {
   const grp = groupOf(tab);
   if (grp) ui.lastSub[grp[0]] = tab;
   for (const b of dom.tabs.children) b.classList.toggle('on', !!grp && b.dataset.tab === grp[0]);
-  syncBrushTool();
+  syncBrushTool(); syncLegLines();
   overlay.setMode(tab === 'draw' ? 'draw' : (tab === 'text' || tab === 'sticker') ? 'select' : 'idle');
   if (tab === 'draw') overlay.setBrush({ ...ui.brush });
   if (tab === 'crop') openCrop();
@@ -1927,7 +2021,7 @@ async function exportImage(fmt, maxSide) {
     if (cut) {
       ctx.drawImage(engine.canvas, 0, 0, w, h);
       ctx.globalCompositeOperation = 'destination-in'; ctx.imageSmoothingQuality = 'high';
-      ctx.drawImage(curMask(), 0, 0, w, h);
+      { const mm = bodyOn() ? stretchBand(curMask(), state.body.y0, state.body.y1, state.body.k) : curMask(); ctx.drawImage(mm, 0, 0, w, h); }
       ctx.globalCompositeOperation = 'source-over';
       if (!overlay.isEmpty()) { if (overlay.whenReady) await overlay.whenReady(); overlay.renderTo(ctx, w, h); }
     } else {
@@ -2008,7 +2102,7 @@ async function doExport() {
 /* ---------- Khởi động ---------- */
 function init() {
   try { engine = createEngine(dom.gl); } catch (e) { dom.empty.querySelector('p').textContent = e.message; return; }
-  retouch = new RetouchTool(dom.stage, { onOp: (op) => (op.type === 'maskAdd' || op.type === 'maskErase' ? addMaskEdit(op) : addRetouch(op)) });
+  retouch = new RetouchTool(dom.stage, { onOp: (op0) => { const op = unstretchOp(op0); if (op.type === 'maskAdd' || op.type === 'maskErase') addMaskEdit(op); else addRetouch(op); } });
   overlay = new Overlay(dom.stage, {
     onChange: () => { commitSoon(); },
     onSelect: () => { if (ui.tab === 'text' || ui.tab === 'sticker') renderPanel(); },

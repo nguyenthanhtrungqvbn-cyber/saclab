@@ -1,6 +1,6 @@
 ﻿/* Sáº¯c Lab service worker â€” offline support.
    Bump VERSION whenever shipped files change so clients pick up the new build. */
-const VERSION = 'saclab-v18';
+const VERSION = 'saclab-v19';
 
 const CORE = [
   './',

@@ -29,6 +29,56 @@ export function applyOp(canvas, op) {
   else if (op.type === 'mosaic') mosaicOp(ctx, W, H, op);
   else if (op.type === 'blur') blurOp(ctx, W, H, op);
   else if (op.type === 'remove') removeOp(ctx, W, H, op);
+  else if (op.type === 'warp') warpOp(ctx, W, H, op);
+}
+
+/* Đẩy hình (liquify): nội dung quanh (x,y) dời theo (dx,dy), suy giảm mềm theo bán kính r.
+ *   { type:'warp', x, y, dx, dy, r } */
+function warpOp(ctx, W, H, op) {
+  const r = Math.max(2, +op.r || 0), dx = +op.dx || 0, dy = +op.dy || 0;
+  if (!isFinite(dx + dy) || (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5)) return;
+  // giới hạn độ dời để không xé ảnh
+  const L = Math.hypot(dx, dy), lim = r * 0.6, s = L > lim ? lim / L : 1, ux = dx * s, uy = dy * s;
+  const cx = op.x + ux * 0.5, cy = op.y + uy * 0.5, R = r * 1.1;
+  const x0 = clamp(Math.floor(cx - R), 0, W), x1 = clamp(Math.ceil(cx + R), 0, W);
+  const y0 = clamp(Math.floor(cy - R), 0, H), y1 = clamp(Math.ceil(cy + R), 0, H);
+  if (x1 <= x0 || y1 <= y0) return;
+  const m = Math.ceil(lim + 2);
+  const rx0 = clamp(x0 - m, 0, W), ry0 = clamp(y0 - m, 0, H), rx1 = clamp(x1 + m, 0, W), ry1 = clamp(y1 + m, 0, H);
+  const rw = rx1 - rx0, rh = ry1 - ry0;
+  const d = ctx.getImageData(rx0, ry0, rw, rh).data;
+  const out = ctx.getImageData(x0, y0, x1 - x0, y1 - y0), o = out.data, ow = x1 - x0;
+  for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+    const q = Math.hypot(x + 0.5 - cx, y + 0.5 - cy) / R;
+    if (q >= 1) continue;
+    const w = (1 - q * q) * (1 - q * q);
+    const sx = clamp(x + 0.5 - ux * w - rx0 - 0.5, 0, rw - 1.001), sy = clamp(y + 0.5 - uy * w - ry0 - 0.5, 0, rh - 1.001);
+    const ix = sx | 0, iy = sy | 0, fx = sx - ix, fy = sy - iy;
+    const a = (iy * rw + ix) * 4, b = a + 4, c = a + rw * 4, e = c + 4, k = ((y - y0) * ow + (x - x0)) * 4;
+    for (let ch = 0; ch < 3; ch++) o[k + ch] = (d[a + ch] * (1 - fx) + d[b + ch] * fx) * (1 - fy) + (d[c + ch] * (1 - fx) + d[e + ch] * fx) * fy;
+  }
+  ctx.putImageData(out, x0, y0);
+}
+
+/* Kéo dài một dải ngang [y0,y1] (tỉ lệ chiều cao) thêm k lần độ cao dải; trả canvas mới cao hơn. */
+export function stretchBand(src, y0, y1, k) {
+  const W = src.width, H = src.height;
+  const a = Math.round(clamp(Math.min(y0, y1), 0, 1) * H), b = Math.round(clamp(Math.max(y0, y1), 0, 1) * H);
+  const band = b - a, add = Math.round(band * k);
+  const c = document.createElement('canvas'); c.width = W; c.height = H + add;
+  if (band < 2 || add < 1) { c.height = H; c.getContext('2d').drawImage(src, 0, 0); return c; }
+  const x = c.getContext('2d'); x.imageSmoothingQuality = 'high';
+  x.drawImage(src, 0, 0, W, a, 0, 0, W, a);
+  x.drawImage(src, 0, a, W, band, 0, a, W, band + add);
+  if (H - b > 0) x.drawImage(src, 0, b, W, H - b, 0, b + add, W, H - b);
+  return c;
+}
+// đổi toạ độ y từ ảnh đã kéo về ảnh gốc
+export function unstretchY(y, H, y0, y1, k) {
+  const a = Math.round(Math.min(y0, y1) * H), b = Math.round(Math.max(y0, y1) * H), add = Math.round((b - a) * k);
+  if (y <= a) return y;
+  if (y >= b + add) return y - add;
+  return a + (y - a) * (b - a) / Math.max(1, b - a + add);
 }
 
 /* =====================================================================
@@ -275,6 +325,9 @@ export function transformOps(ops, m) {
   return (ops || []).map((op) => {
     if (op.type === 'heal') {
       return { ...op, x: a * op.x + c * op.y + e, y: b * op.x + d * op.y + f, r: op.r * s };
+    }
+    if (op.type === 'warp') {
+      return { ...op, x: a * op.x + c * op.y + e, y: b * op.x + d * op.y + f, dx: a * op.dx + c * op.dy, dy: b * op.dx + d * op.dy, r: op.r * s };
     }
     if (op.pts) {
       const p = op.pts || [], q = new Array(p.length);
@@ -673,7 +726,7 @@ function boxFilter(src, dst, tmp, col, w, h, rad) {
  * ===================================================================== */
 
 const HL = 'rgba(245,184,61,.35)';
-const MODES = ['heal', 'smooth', 'mosaic', 'blur', 'remove', 'maskAdd', 'maskErase'];
+const MODES = ['heal', 'smooth', 'mosaic', 'blur', 'remove', 'maskAdd', 'maskErase', 'warp'];
 const STROKE = ['smooth', 'mosaic', 'blur', 'remove', 'maskAdd', 'maskErase'];
 const ACCENT = '#f5b83d';
 
@@ -683,7 +736,7 @@ export class RetouchTool {
     this.onOp = onOp || (() => {});
     this.mode = 'off';
     this.imgW = 0; this.imgH = 0;
-    this.brush = { heal: { size: 0.02, strength: 1 }, smooth: { size: 0.05, strength: 0.6 }, mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 }, remove: { size: 0.04, strength: 1 }, maskAdd: { size: 0.04, strength: 1 }, maskErase: { size: 0.04, strength: 1 } };
+    this.brush = { heal: { size: 0.02, strength: 1 }, smooth: { size: 0.05, strength: 0.6 }, mosaic: { size: 0.05, strength: 0.5 }, blur: { size: 0.06, strength: 0.5 }, remove: { size: 0.04, strength: 1 }, maskAdd: { size: 0.04, strength: 1 }, maskErase: { size: 0.04, strength: 1 }, warp: { size: 0.08, strength: 1 } };
     this.g = null;          // active gesture
     this.cursor = null;     // {x,y} image px for outline
     this.flashUntil = 0;
@@ -876,7 +929,10 @@ export class RetouchTool {
     this.g = null;
     try { this.canvas.releasePointerCapture(e.pointerId); } catch (_) { /* ignore */ }
     if (e.pointerType !== 'mouse') this.cursor = null;
-    if (g.mode === 'heal') {
+    if (g.mode === 'warp') {
+      const l = g.last || g.start;
+      if (Math.hypot(l.x - g.start.x, l.y - g.start.y) > 1) this.onOp({ type: 'warp', x: g.start.x, y: g.start.y, dx: l.x - g.start.x, dy: l.y - g.start.y, r: g.r });
+    } else if (g.mode === 'heal') {
       if (g.moved < 10) {
         const op = { type: 'heal', x: g.start.x, y: g.start.y, r: g.r };
         this.rings.push({ x: op.x, y: op.y, r: op.r, t0: performance.now() });
@@ -966,6 +1022,10 @@ export class RetouchTool {
       ctx.restore();
     };
 
+    if (g && g.mode === 'warp' && g.last) { // mũi tên hướng đẩy
+      ctx.save(); ctx.lineWidth = 2.5 * px; ctx.strokeStyle = ACCENT; ctx.lineCap = 'round';
+      ctx.beginPath(); ctx.moveTo(g.start.x * sx, g.start.y * sy); ctx.lineTo(g.last.x * sx, g.last.y * sy); ctx.stroke(); ctx.restore();
+    }
     const r = g ? g.r : this._radiusPx();
     if (this.cursor && (g || this.cursor)) outline(this.cursor.x, this.cursor.y, r, 1);
     else if (now < this.flashUntil && this.flashPos) outline(this.flashPos.x, this.flashPos.y, r, clamp((this.flashUntil - now) / 300, 0, 1));

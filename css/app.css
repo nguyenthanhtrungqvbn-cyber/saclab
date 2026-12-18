@@ -239,3 +239,8 @@ input[type=range]::-moz-range-thumb { width: 24px; height: 24px; border-radius: 
 /* bảng công cụ không bao giờ che quá nửa màn hình: dài thì cuộn */
 #panel { max-height: 40vh; overflow-y: auto; overscroll-behavior: contain; }
 #panel .chip small { opacity: .7; font-size: 11px; margin-left: 2px; }
+
+/* đường chọn vùng chân */
+.legline { position: absolute; left: 0; right: 0; height: 0; border-top: 2px dashed #f5b83d; z-index: 6; touch-action: none; }
+.legline::before { content: ""; position: absolute; left: 0; right: 0; top: -18px; height: 36px; }
+.legline span { position: absolute; right: 6px; top: -11px; background: #f5b83d; color: #1a1205; font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 10px; pointer-events: none; }
